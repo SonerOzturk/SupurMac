@@ -1,0 +1,271 @@
+import AppKit
+import SwiftUI
+
+@main
+struct SupurMacApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    init() {
+        if CommandLine.arguments.contains("--scan") {
+            CleanCLI.report()
+            exit(0)
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup(Lang.appName) {
+            RootView()
+                .frame(minWidth: 880, minHeight: 580)
+        }
+        .defaultSize(width: 1040, height: 700)
+        .commands { CommandGroup(replacing: .newItem) {} }
+
+        Settings { SettingsView().frame(width: 560, height: 620) }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+enum AppSection: String, CaseIterable, Identifiable {
+    case clean, apps, analyze, settings
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .clean: L("Temizle")
+        case .apps: L("Uygulamalar")
+        case .analyze: L("Analiz")
+        case .settings: L("Ayarlar")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .clean: "sparkles"
+        case .apps: "square.grid.2x2"
+        case .analyze: "chart.pie"
+        case .settings: "gearshape"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .clean: L("Önbellek, günlük ve geliştirici artıkları")
+        case .apps: L("Uygulamaları artıklarıyla birlikte kaldırın")
+        case .analyze: L("Diskte yer kaplayan klasörleri bulun")
+        case .settings: ""
+        }
+    }
+}
+
+struct SettingsView: View {
+    @AppStorage(Lang.key) private var language = ""
+    @AppStorage(Prefs.permanentCacheRemovalKey) private var permanent = false
+    @AppStorage(Prefs.quickUninstallKey) private var quickUninstall = false
+    @State private var neverPathsRaw: [String] = NeverClean.paths.sorted()
+    @State private var neverNamesRaw: [String] = NeverClean.names.sorted()
+    @State private var fullDiskAccess = FS.hasFullDiskAccess
+
+    var body: some View {
+        Form {
+            Section(L("Genel")) {
+                Picker(selection: $language) {
+                    Text(L("Sistem dili")).tag("")
+                    Text("Türkçe").tag("tr")
+                    Text("English").tag("en")
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Dil"))
+                        Text(L("Değişiklik hemen uygulanır")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section(L("Temizlik")) {
+                Picker(selection: $permanent) {
+                    VStack(alignment: .leading) {
+                        Text(L("Çöp Sepeti'ne taşı"))
+                        Text(L("Çöp Sepeti boşaltılana kadar geri alınabilir")).font(.caption).foregroundStyle(.secondary)
+                    }.tag(false)
+                    VStack(alignment: .leading) {
+                        Text(L("Kalıcı olarak sil"))
+                        Text(L("Doğrudan silinir, Çöp Sepeti'nden geri alınamaz")).font(.caption).foregroundStyle(.secondary)
+                    }.tag(true)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Önbellek silme"))
+                        Text(L("Yalnızca önbellekleri etkiler; uygulama kaldırma her zaman Çöp Sepeti'ni kullanır"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+            }
+
+            Section {
+                if neverPathsRaw.isEmpty && neverNamesRaw.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Henüz hariç tutulan öğe yok"))
+                        Text(L("Temizlik listesinde bir öğeye sağ tıklayıp “Bunu Bir Daha Temizleme”yi seçin"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(neverNamesRaw, id: \.self) { name in
+                    excludedRow(icon: "folder.badge.minus", title: L("Adı “%@” olan tüm klasörler", name), path: nil) {
+                        NeverClean.removeName(name)
+                    }
+                }
+                ForEach(neverPathsRaw, id: \.self) { path in
+                    excludedRow(icon: "folder", title: URL(fileURLWithPath: path).lastPathComponent,
+                                path: path.replacingOccurrences(of: FS.home.path, with: "~")) {
+                        NeverClean.remove(path)
+                    }
+                }
+            } header: {
+                Text(L("Temizlikten hariç tutulanlar"))
+            } footer: {
+                Text(L("Buradaki öğeler her temizlikte atlanır")).font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section(L("Uygulama kaldırma")) {
+                Toggle(isOn: $quickUninstall) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Hızlı kaldırma"))
+                        Text(L("Sonuç penceresini atla, özeti alt satırda göster. Hata olursa ayrıntılar yine açılır."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section(L("Sistem izinleri")) {
+                HStack {
+                    Image(systemName: fullDiskAccess ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                        .foregroundStyle(fullDiskAccess ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("Tam Disk Erişimi"))
+                        Text(fullDiskAccess ? L("Korumalı klasörlerdeki önbellekler ve artıklar taranır")
+                                            : L("Daha fazla önbellek ve artık bulmak için açın"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(L("Sistem Ayarları'nı Aç")) { FS.openFullDiskAccessSettings() }
+                    Button { fullDiskAccess = FS.hasFullDiskAccess } label: { Image(systemName: "arrow.clockwise") }
+                        .help(L("Yeniden kontrol et"))
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(L("Ayarlar"))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            fullDiskAccess = FS.hasFullDiskAccess
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            let p = NeverClean.paths.sorted(), n = NeverClean.names.sorted()
+            if p != neverPathsRaw { neverPathsRaw = p }
+            if n != neverNamesRaw { neverNamesRaw = n }
+        }
+    }
+
+    private func excludedRow(icon: String, title: String, path: String?, remove: @escaping () -> Void) -> some View {
+        HStack {
+            Image(systemName: icon).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).lineLimit(1)
+                if let path { Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+            }
+            Spacer()
+            Button(L("Sonraki temizlikte izin ver"), action: remove)
+        }
+    }
+}
+
+struct RootView: View {
+    @AppStorage(Lang.key) private var language = ""
+    @State private var section: AppSection? = .clean
+    @StateObject private var clean = CleanModel()
+    @StateObject private var apps = AppsModel()
+    @StateObject private var analyze = AnalyzeModel()
+
+    var body: some View {
+        NavigationSplitView {
+            List(AppSection.allCases, selection: $section) { s in
+                Label(s.title, systemImage: s.icon).tag(s)
+            }
+            .navigationSplitViewColumnWidth(min: 170, ideal: 190)
+        } detail: {
+            switch section ?? .clean {
+            case .clean: CleanView(model: clean)
+            case .apps: AppsView(model: apps)
+            case .analyze: AnalyzeView(model: analyze)
+            case .settings: SettingsView()
+            }
+        }
+        // Dil değişince tüm metinler yeniden çizilsin.
+        .id(language)
+        .onChange(of: language) { NSApp.mainWindow?.title = Lang.appName }
+    }
+}
+
+// MARK: - Ortak görünümler
+
+struct SafetyBadge: View {
+    let safety: Safety
+
+    var body: some View {
+        Text(safety.title)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Color(nsColor: safety.color).opacity(0.18), in: Capsule())
+            .foregroundStyle(Color(nsColor: safety.color))
+            .help(safety.help)
+    }
+}
+
+struct DiskAccessBanner: View {
+    let text: String
+    @State private var granted = FS.hasFullDiskAccess
+
+    var body: some View {
+        if !granted {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield").foregroundStyle(.orange)
+                Text(text).font(.callout)
+                Spacer()
+                Button(L("Disk Erişimini Aç")) { FS.openFullDiskAccessSettings() }
+                Button(L("Kontrol Et")) { granted = FS.hasFullDiskAccess }
+            }
+            .padding(10)
+            .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}
+
+struct Hero: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    var busy = false
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle().fill(LinearGradient(colors: [.teal, .blue], startPoint: .topLeading,
+                                             endPoint: .bottomTrailing))
+                    .frame(width: 110, height: 110)
+                if busy {
+                    ProgressView().controlSize(.large).tint(.white)
+                } else {
+                    Image(systemName: icon).font(.system(size: 46, weight: .semibold)).foregroundStyle(.white)
+                }
+            }
+            Text(title).font(.title2.weight(.semibold))
+            Text(subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+    }
+}
