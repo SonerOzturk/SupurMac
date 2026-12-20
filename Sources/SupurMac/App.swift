@@ -33,7 +33,16 @@ struct SupurMacApp: App {
             let sampler = SystemSampler()
             _ = sampler.sample()
             Thread.sleep(forTimeInterval: 1)
-            print(sampler.sample())
+            let s = sampler.sample()
+            print("cpu \(s.cpu) cores \(s.cores.count) gpu \(String(describing: s.gpu)) temp \(String(describing: s.cpuTemp)) soc \(String(describing: s.socTemp))")
+            print("battery \(String(describing: s.battery))")
+            print("processes \(s.processCount) groups \(s.groups.count)")
+            for g in s.groups.sorted(by: { $0.memory > $1.memory }).prefix(8) {
+                print("  \(g.name) [\(g.detail ?? "")] mem \(formatBytes(g.memory)) cpu \(g.cpu) pwr \(String(describing: g.power)) pid \(g.pid)")
+            }
+            if let g = s.groups.first(where: { $0.name == "Finder" }) {
+                print(ProcessExplainer.explain(g, procs: s.procs).text)
+            }
             exit(0)
         }
         if CommandLine.arguments.contains("--scan") {

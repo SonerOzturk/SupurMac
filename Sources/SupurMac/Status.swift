@@ -2,17 +2,10 @@ import AppKit
 import Darwin
 import IOKit
 import IOKit.ps
+import Network
 import SwiftUI
 
-// MARK: - Ölçümler
-
-struct ProcessRow: Identifiable, Equatable {
-    let pid: Int32
-    let name: String
-    let cpu: Double
-    let memory: Int64
-    var id: Int32 { pid }
-}
+// MARK: - Veri türleri
 
 struct BatteryInfo: Equatable {
     var percent: Int
@@ -22,11 +15,43 @@ struct BatteryInfo: Equatable {
     var cycles: Int?
     var health: Int?           // tasarım kapasitesine göre %
     var temperature: Double?   // °C
+    var adapterWatts: Int?     // takılı adaptörün gücü
+    var drawWatts: Double?     // pilden çekilen güç (boşalırken)
+}
+
+/// Tek bir süreç (ps ve libproc'tan).
+struct ProcInfo: Equatable {
+    let pid: Int32
+    let ppid: Int32
+    let uid: uid_t
+    let cpu: Double
+    let memory: Int64
+    let path: String
+    var power: Double?         // enerji etkisi puanı; yalnızca kullanıcının kendi süreçleri için ölçülebilir
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+/// Tabloda bir satır: bir uygulama ve yardımcı süreçleri ya da tek bir süreç.
+struct ProcGroup: Identifiable, Equatable {
+    let id: String             // uygulama paket yolu ya da "pid:123"
+    let name: String
+    let detail: String?        // görünen addan farklıysa çalıştırılabilir dosya adı ya da süreç sayısı
+    let appPath: String?
+    let pid: Int32             // ana süreç
+    let members: [ProcInfo]
+    let cpu: Double
+    let memory: Int64
+    let power: Double?
+    var executablePath: String { members.first { $0.pid == pid }?.path ?? members.first?.path ?? "" }
 }
 
 struct SystemSnapshot: Equatable {
     var cpu: Double = 0                 // 0…1
+    var cores: [Double] = []            // çekirdek başına 0…1
     var load: Double = 0
+    var gpu: Double?                    // 0…1
+    var cpuTemp: Double?
+    var socTemp: Double?
     var memUsed: Int64 = 0
     var memTotal: Int64 = Int64(ProcessInfo.processInfo.physicalMemory)
     var memApp: Int64 = 0
@@ -43,16 +68,77 @@ struct SystemSnapshot: Equatable {
     var battery: BatteryInfo?
     var thermal: ProcessInfo.ThermalState = .nominal
     var uptime: TimeInterval = 0
-    var processes: [ProcessRow] = []
+    var processCount = 0
+    var groups: [ProcGroup] = []
+    var procs: [Int32: ProcInfo] = [:]
 }
 
-/// Sistem göstergelerini okur. Fark gerektiren değerler (CPU, ağ, disk) için önceki örneği tutar.
+// MARK: - Sıcaklık sensörleri (Apple silicon)
+
+@_silgen_name("IOHIDEventSystemClientCreate")
+private func IOHIDEventSystemClientCreate(_ allocator: CFAllocator?) -> Unmanaged<AnyObject>?
+@_silgen_name("IOHIDEventSystemClientSetMatching")
+private func IOHIDEventSystemClientSetMatching(_ client: AnyObject, _ matching: CFDictionary) -> Int32
+@_silgen_name("IOHIDEventSystemClientCopyServices")
+private func IOHIDEventSystemClientCopyServices(_ client: AnyObject) -> Unmanaged<CFArray>?
+@_silgen_name("IOHIDServiceClientCopyProperty")
+private func IOHIDServiceClientCopyProperty(_ service: AnyObject, _ key: CFString) -> Unmanaged<AnyObject>?
+@_silgen_name("IOHIDServiceClientCopyEvent")
+private func IOHIDServiceClientCopyEvent(_ service: AnyObject, _ type: Int64, _ options: Int32, _ timestamp: Int64) -> Unmanaged<AnyObject>?
+@_silgen_name("IOHIDEventGetFloatValue")
+private func IOHIDEventGetFloatValue(_ event: AnyObject, _ field: Int32) -> Double
+
+/// Apple silicon sıcaklık sensörlerini HID olay sistemi üzerinden okur. Intel Mac'lerde boş döner.
+final class TemperatureReader {
+    private var services: [(name: String, service: AnyObject)] = []
+    private var client: AnyObject?   // sensörler istemci yaşadığı sürece okunabilir
+
+    init() {
+        guard let client = IOHIDEventSystemClientCreate(kCFAllocatorDefault)?.takeRetainedValue() else { return }
+        self.client = client
+        // Sayfa 0xff00, kullanım 5: sıcaklık sensörleri
+        _ = IOHIDEventSystemClientSetMatching(client, ["PrimaryUsagePage": 0xff00, "PrimaryUsage": 5] as CFDictionary)
+        guard let list = IOHIDEventSystemClientCopyServices(client)?.takeRetainedValue() as? [AnyObject] else { return }
+        services = list.compactMap { s in
+            guard let name = IOHIDServiceClientCopyProperty(s, "Product" as CFString)?.takeRetainedValue() as? String
+            else { return nil }
+            return (name, s)
+        }
+    }
+
+    /// (işlemci, SoC) ortalama sıcaklıkları.
+    func read() -> (cpu: Double?, soc: Double?) {
+        var die: [Double] = [], cluster: [Double] = [], soc: [Double] = []
+        for (name, s) in services {
+            guard let e = IOHIDServiceClientCopyEvent(s, 15, 0, 0)?.takeRetainedValue() else { continue }
+            let v = IOHIDEventGetFloatValue(e, 15 << 16)
+            guard v > 5, v < 130 else { continue }
+            if name.hasPrefix("PMU tdie") || name.hasPrefix("PMU2 tdie") { die.append(v) }
+            else if name.hasPrefix("pACC") || name.hasPrefix("eACC") { cluster.append(v) }
+            else if name.hasPrefix("SOC") { soc.append(v) }
+        }
+        func avg(_ a: [Double]) -> Double? { a.isEmpty ? nil : a.reduce(0, +) / Double(a.count) }
+        return (avg(die) ?? avg(cluster), avg(soc))
+    }
+}
+
+// MARK: - Örnekleyici
+
+/// Sistem göstergelerini okur. Fark gerektiren değerler (CPU, ağ, disk, enerji) için önceki örneği tutar.
 /// Yalnızca kendi arka plan kuyruğunda kullanılır.
 final class SystemSampler: @unchecked Sendable {
-    private var lastTicks: [UInt64]?
+    private var lastTicks: [[UInt64]]?
     private var lastNet: (UInt64, UInt64)?
     private var lastDisk: (UInt64, UInt64)?
+    private var lastUsage: [Int32: (cpuTime: UInt64, wakeups: UInt64)] = [:]
+    private let timebase: Double = {
+        var tb = mach_timebase_info()
+        mach_timebase_info(&tb)
+        return Double(tb.numer) / Double(tb.denom)
+    }()
     private var lastTime: Date?
+    private lazy var temps = TemperatureReader()
+    private var appNames: [String: String] = [:]
 
     func sample() -> SystemSnapshot {
         var s = SystemSnapshot()
@@ -60,16 +146,24 @@ final class SystemSampler: @unchecked Sendable {
         let dt = lastTime.map { now.timeIntervalSince($0) } ?? 0
         lastTime = now
 
-        // CPU: tüm çekirdeklerin tıklarının farkı
+        // CPU: çekirdek başına tık farkları
         let ticks = Self.cpuTicks()
         if let prev = lastTicks, prev.count == ticks.count {
-            let busy = Double((ticks[0] &- prev[0]) &+ (ticks[1] &- prev[1]) &+ (ticks[2] &- prev[2]))
-            let total = busy + Double(ticks[3] &- prev[3])
-            s.cpu = total > 0 ? busy / total : 0
+            var busyAll = 0.0, totalAll = 0.0
+            for (c, p) in zip(ticks, prev) {
+                let busy = Double((c[0] &- p[0]) &+ (c[1] &- p[1]) &+ (c[2] &- p[2]))
+                let total = busy + Double(c[3] &- p[3])
+                s.cores.append(total > 0 ? busy / total : 0)
+                busyAll += busy
+                totalAll += total
+            }
+            s.cpu = totalAll > 0 ? busyAll / totalAll : 0
         }
         lastTicks = ticks
         var loads = [Double](repeating: 0, count: 3)
         if getloadavg(&loads, 3) > 0 { s.load = loads[0] }
+        s.gpu = Self.gpuUtilization()
+        (s.cpuTemp, s.socTemp) = temps.read()
 
         // Bellek
         var vm = vm_statistics64()
@@ -115,29 +209,59 @@ final class SystemSampler: @unchecked Sendable {
         s.battery = Self.battery()
         s.thermal = ProcessInfo.processInfo.thermalState
         s.uptime = Self.uptime()
-        s.processes = Self.topProcesses(limit: 8)
+
+        // Süreçler
+        let procs = processes(dt: dt)
+        s.processCount = procs.count
+        s.procs = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        s.groups = group(procs)
         return s
     }
 
-    // user, system, nice, idle toplamları
-    static func cpuTicks() -> [UInt64] {
+    // MARK: İşlemci ve GPU
+
+    /// Her çekirdek için [user, system, nice, idle] tıkları.
+    static func cpuTicks() -> [[UInt64]] {
         var cpuCount: natural_t = 0
         var info: processor_info_array_t?
         var infoCount: mach_msg_type_number_t = 0
         guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &cpuCount, &info, &infoCount) == KERN_SUCCESS,
-              let info else { return [0, 0, 0, 0] }
-        var t: [UInt64] = [0, 0, 0, 0]
+              let info else { return [] }
+        var out: [[UInt64]] = []
         for i in 0..<Int(cpuCount) {
             let b = Int(CPU_STATE_MAX) * i
-            t[0] += UInt64(UInt32(bitPattern: info[b + Int(CPU_STATE_USER)]))
-            t[1] += UInt64(UInt32(bitPattern: info[b + Int(CPU_STATE_SYSTEM)]))
-            t[2] += UInt64(UInt32(bitPattern: info[b + Int(CPU_STATE_NICE)]))
-            t[3] += UInt64(UInt32(bitPattern: info[b + Int(CPU_STATE_IDLE)]))
+            out.append([Int(CPU_STATE_USER), Int(CPU_STATE_SYSTEM), Int(CPU_STATE_NICE), Int(CPU_STATE_IDLE)]
+                .map { UInt64(UInt32(bitPattern: info[b + $0])) })
         }
         vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info),
                       vm_size_t(Int(infoCount) * MemoryLayout<integer_t>.stride))
-        return t
+        return out
     }
+
+    static func registryValue(_ className: String, _ key: String) -> Any? {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iter) == KERN_SUCCESS
+        else { return nil }
+        defer { IOObjectRelease(iter) }
+        var entry = IOIteratorNext(iter)
+        while entry != 0 {
+            let value = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+            IOObjectRelease(entry)
+            if let value { return value }
+            entry = IOIteratorNext(iter)
+        }
+        return nil
+    }
+
+    static func gpuUtilization() -> Double? {
+        guard let stats = registryValue("IOAccelerator", "PerformanceStatistics") as? [String: Any],
+              let v = (stats["Device Utilization %"] as? NSNumber)?.doubleValue else { return nil }
+        return v / 100
+    }
+
+    static let gpuCores: Int? = (registryValue("IOAccelerator", "gpu-core-count") as? NSNumber)?.intValue
+
+    // MARK: Sistem bilgileri
 
     static func sysctlInt(_ name: String) -> Int64? {
         var v: Int64 = 0
@@ -215,46 +339,129 @@ final class SystemSampler: @unchecked Sendable {
             if let t = d[charging ? kIOPSTimeToFullChargeKey : kIOPSTimeToEmptyKey] as? Int, t > 0 { minutes = t }
             var info = BatteryInfo(percent: max > 0 ? cur * 100 / max : cur, charging: charging, pluggedIn: plugged,
                                    minutesLeft: minutes)
-            // Döngü sayısı, sağlık ve sıcaklık: AppleSmartBattery
+            // Döngü sayısı, sağlık, sıcaklık ve güç: AppleSmartBattery
             let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
             if service != 0 {
                 defer { IOObjectRelease(service) }
-                func prop(_ k: String) -> Int? {
-                    (IORegistryEntryCreateCFProperty(service, k as CFString, kCFAllocatorDefault, 0)?
-                        .takeRetainedValue() as? NSNumber)?.intValue
+                func prop(_ k: String) -> Any? {
+                    IORegistryEntryCreateCFProperty(service, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
                 }
-                info.cycles = prop("CycleCount")
-                if let raw = prop("AppleRawMaxCapacity") ?? prop("NominalChargeCapacity"),
-                   let design = prop("DesignCapacity"), design > 0 {
+                func int(_ k: String) -> Int? { (prop(k) as? NSNumber)?.intValue }
+                info.cycles = int("CycleCount")
+                if let raw = int("AppleRawMaxCapacity") ?? int("NominalChargeCapacity"), let design = int("DesignCapacity"),
+                   design > 0 {
                     info.health = min(100, raw * 100 / design)
                 }
-                if let t = prop("Temperature") { info.temperature = Double(t) / 100 }
+                if let t = int("Temperature") { info.temperature = Double(t) / 100 }
+                if plugged, let w = (prop("AdapterDetails") as? [String: Any])?["Watts"] as? NSNumber, w.intValue > 0 {
+                    info.adapterWatts = w.intValue
+                }
+                if let amp = int("InstantAmperage") ?? int("Amperage"), let volt = int("Voltage") {
+                    let a = Int64(truncatingIfNeeded: amp)  // işaretli değer, boşalırken negatif
+                    if a < 0 { info.drawWatts = Double(-a) * Double(volt) / 1_000_000 }
+                }
             }
             return info
         }
         return nil
     }
 
-    /// İşlemciyi en çok kullanan süreçler (ps çıktısından).
-    static func topProcesses(limit: Int) -> [ProcessRow] {
+    // MARK: Süreçler
+
+    /// Tüm süreçler. ps her kullanıcının süreçlerini görebilir; güç ve gerçek bellek ayak izi
+    /// yalnızca kullanıcının kendi süreçleri için libproc'tan okunur.
+    private func processes(dt: TimeInterval) -> [ProcInfo] {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/ps")
-        p.arguments = ["-Aceo", "pid=,pcpu=,rss=,comm=", "-r"]
+        p.arguments = ["-Axo", "pid=,ppid=,uid=,pcpu=,rss=,comm="]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         guard (try? p.run()) != nil else { return [] }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        var rows: [ProcessRow] = []
+
+        let me = getuid()
+        var usage: [Int32: (cpuTime: UInt64, wakeups: UInt64)] = [:]
+        var out: [ProcInfo] = []
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
-            guard parts.count == 4, let pid = Int32(parts[0]), let cpu = Double(parts[1]), let rss = Int64(parts[2]) else { continue }
-            if pid == 0 { continue }
-            rows.append(ProcessRow(pid: pid, name: String(parts[3]), cpu: cpu, memory: rss * 1024))
-            if rows.count >= limit { break }
+            let f = line.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
+            guard f.count == 6, let pid = Int32(f[0]), let ppid = Int32(f[1]), let uid = UInt32(f[2]),
+                  var cpu = Double(f[3]), let rss = Int64(f[4]), pid > 0 else { continue }
+            var path = String(f[5])
+            var memory = rss * 1024
+            var power: Double?
+            if uid == me {
+                var ri = rusage_info_v6()
+                let r = withUnsafeMutablePointer(to: &ri) {
+                    $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V6, $0) }
+                }
+                if r == 0 {
+                    memory = Int64(ri.ri_phys_footprint)
+                    let now = (cpuTime: ri.ri_user_time + ri.ri_system_time,
+                               wakeups: ri.ri_interrupt_wkups + ri.ri_pkg_idle_wkups)
+                    usage[pid] = now
+                    if let prev = lastUsage[pid], dt > 0, now.cpuTime >= prev.cpuTime, now.wakeups >= prev.wakeups {
+                        // Anlık CPU yüzdesi (ps'nin yavaş azalan ortalaması yerine)
+                        cpu = Double(now.cpuTime - prev.cpuTime) * timebase / 1e9 / dt * 100
+                        // Enerji etkisi: işlemci kullanımı + uyandırma başına küçük bir maliyet
+                        power = cpu + Double(now.wakeups - prev.wakeups) / dt * 0.05
+                    }
+                }
+                // ps kısaltılmış ad verebilir; tam yolu libproc'tan al.
+                var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+                if proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 { path = String(cString: buf) }
+            }
+            out.append(ProcInfo(pid: pid, ppid: ppid, uid: uid, cpu: cpu, memory: memory, path: path, power: power))
         }
-        return rows
+        lastUsage = usage
+        return out
+    }
+
+    /// Bir uygulama paketinin içindeki süreçleri (yardımcılar dahil) en dıştaki .app altında birleştirir.
+    private func group(_ procs: [ProcInfo]) -> [ProcGroup] {
+        var byApp: [String: [ProcInfo]] = [:]
+        var singles: [ProcInfo] = []
+        for p in procs {
+            if let r = p.path.range(of: ".app/") {
+                byApp[String(p.path[..<r.lowerBound]) + ".app", default: []].append(p)
+            } else {
+                singles.append(p)
+            }
+        }
+        var groups: [ProcGroup] = []
+        for (app, members) in byApp {
+            let name = appName(app)
+            let mainExec = app + "/Contents/MacOS/"
+            let main = members.filter { $0.path.hasPrefix(mainExec) && !$0.path.dropFirst(mainExec.count).contains("/") }
+                .min { $0.pid < $1.pid } ?? members.min { $0.pid < $1.pid }!
+            let detail: String?
+            if members.count > 1 {
+                detail = L("%ld süreç", members.count)
+            } else {
+                detail = main.name.caseInsensitiveCompare(name) == .orderedSame ? nil : main.name
+            }
+            groups.append(makeGroup(id: app, name: name, detail: detail, appPath: app, main: main.pid, members: members))
+        }
+        for p in singles {
+            groups.append(makeGroup(id: "pid:\(p.pid)", name: p.name, detail: nil, appPath: nil, main: p.pid, members: [p]))
+        }
+        return groups
+    }
+
+    private func makeGroup(id: String, name: String, detail: String?, appPath: String?, main: Int32,
+                           members: [ProcInfo]) -> ProcGroup {
+        let powers = members.compactMap(\.power)
+        return ProcGroup(id: id, name: name, detail: detail, appPath: appPath, pid: main, members: members,
+                         cpu: members.reduce(0) { $0 + $1.cpu }, memory: members.reduce(0) { $0 + $1.memory },
+                         power: powers.isEmpty ? nil : powers.reduce(0, +))
+    }
+
+    private func appName(_ path: String) -> String {
+        if let n = appNames[path] { return n }
+        let n = (FileManager.default.displayName(atPath: path) as NSString).deletingPathExtension
+        appNames[path] = n
+        return n
     }
 }
 
@@ -266,29 +473,57 @@ struct HealthFactor: Identifiable {
     var id: String { text }
 }
 
+enum ProcSort: String {
+    case name, memory, cpu, power, pid
+}
+
 @MainActor
 final class StatusModel: ObservableObject {
     @Published var snap = SystemSnapshot()
     @Published var cpuHistory: [Double] = []
+    @Published var gpuHistory: [Double] = []
     @Published var memHistory: [Double] = []
     @Published var downHistory: [Double] = []
     @Published var upHistory: [Double] = []
+    @Published var tempHistory: [Double] = []
     @Published var ready = false
+    @Published var interface = ""
+    @Published var sort: ProcSort = .memory
+    @Published var ascending = false
+    @Published var search = ""
+    @Published var pinned: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "pinnedProcesses") ?? [])
+    @Published var message: String?
 
-    let hardware: String
+    let chip: String
+    let coreInfo: String
     private let sampler = SystemSampler()
     private let queue = DispatchQueue(label: "supurmac.status", qos: .utility)
     private var timer: Timer?
     private var cpuHighStreak = 0
-    static let historyLength = 60
+    private let pathMonitor = NWPathMonitor()
+    nonisolated static let historyLength = 60
+    static let tempHistoryLength = 150   // 2 sn aralıkla 5 dakika
 
     init() {
-        let model = SystemSampler.sysctlString("hw.model") ?? "Mac"
-        let chip = SystemSampler.sysctlString("machdep.cpu.brand_string") ?? ""
-        let cores = ProcessInfo.processInfo.activeProcessorCount
-        let ram = formatBytes(Int64(ProcessInfo.processInfo.physicalMemory))
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        hardware = "\(model) · \(chip) · \(L("%ld çekirdek", cores)) · \(ram) · macOS \(os.majorVersion).\(os.minorVersion)"
+        let brand = SystemSampler.sysctlString("machdep.cpu.brand_string") ?? "Mac"
+        chip = brand.hasPrefix("Apple ") ? String(brand.dropFirst(6)) : brand
+        let p = SystemSampler.sysctlInt("hw.perflevel0.logicalcpu"), e = SystemSampler.sysctlInt("hw.perflevel1.logicalcpu")
+        let total = ProcessInfo.processInfo.activeProcessorCount
+        if let p, let e, e > 0 {
+            coreInfo = L("%ld çekirdek (%ldP + %ldE)", total, Int(p), Int(e))
+        } else {
+            coreInfo = L("%ld çekirdek", total)
+        }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let name: String
+            if path.status != .satisfied { name = L("Bağlantı yok") }
+            else if path.usesInterfaceType(.wifi) { name = "Wi-Fi" }
+            else if path.usesInterfaceType(.wiredEthernet) { name = "Ethernet" }
+            else if path.usesInterfaceType(.cellular) { name = L("Hücresel") }
+            else { name = L("Diğer") }
+            Task { @MainActor in self?.interface = name }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "supurmac.path"))
     }
 
     func start() {
@@ -304,6 +539,8 @@ final class StatusModel: ObservableObject {
         timer = nil
     }
 
+    func refreshNow() { tick() }
+
     private func tick() {
         let sampler = self.sampler
         queue.async {
@@ -316,14 +553,104 @@ final class StatusModel: ObservableObject {
         snap = s
         ready = true
         cpuHighStreak = s.cpu > 0.8 ? cpuHighStreak + 1 : 0
-        func push(_ arr: inout [Double], _ v: Double) {
+        func push(_ arr: inout [Double], _ v: Double, _ limit: Int = StatusModel.historyLength) {
             arr.append(v)
-            if arr.count > Self.historyLength { arr.removeFirst(arr.count - Self.historyLength) }
+            if arr.count > limit { arr.removeFirst(arr.count - limit) }
         }
         push(&cpuHistory, s.cpu)
+        push(&gpuHistory, s.gpu ?? 0)
         push(&memHistory, s.memTotal > 0 ? Double(s.memUsed) / Double(s.memTotal) : 0)
         push(&downHistory, s.netDown)
         push(&upHistory, s.netUp)
+        if let t = s.cpuTemp { push(&tempHistory, t, Self.tempHistoryLength) }
+    }
+
+    var tempPeak: Double? { tempHistory.max() }
+
+    /// Tablo satırları: sabitlenenler üstte, sonra seçili sıralama.
+    var rows: [ProcGroup] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        let filtered = q.isEmpty ? snap.groups : snap.groups.filter {
+            $0.name.lowercased().contains(q) || String($0.pid).hasPrefix(q)
+                || $0.members.contains { $0.name.lowercased().contains(q) }
+        }
+        let sorted = filtered.sorted { a, b in
+            let r: Bool
+            switch sort {
+            case .name: r = a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .memory: r = a.memory < b.memory
+            case .cpu: r = a.cpu < b.cpu
+            case .power: r = (a.power ?? -1) < (b.power ?? -1)
+            case .pid: r = a.pid < b.pid
+            }
+            return ascending ? r : !r
+        }
+        return sorted.filter { pinned.contains($0.id) } + sorted.filter { !pinned.contains($0.id) }
+    }
+
+    func setSort(_ s: ProcSort) {
+        if sort == s { ascending.toggle() } else { sort = s; ascending = (s == .name) }
+    }
+
+    func togglePin(_ g: ProcGroup) {
+        if pinned.contains(g.id) { pinned.remove(g.id) } else { pinned.insert(g.id) }
+        UserDefaults.standard.set(Array(pinned), forKey: "pinnedProcesses")
+    }
+
+    /// En çok enerji (yoksa işlemci) kullanan satır.
+    var topDrain: ProcGroup? {
+        let me = getpid()
+        return snap.groups.filter { g in !g.members.contains { $0.pid == me } }
+            .max { ($0.power ?? $0.cpu) < ($1.power ?? $1.cpu) }
+    }
+
+    // MARK: Süreç sonlandırma
+
+    static let protectedNames: Set<String> = ["kernel_task", "launchd", "WindowServer", "loginwindow", "logd",
+                                              "opendirectoryd", "securityd", "coreservicesd", "SupurMac"]
+
+    func isProtected(_ g: ProcGroup) -> Bool {
+        g.pid <= 1 || g.pid == getpid() || g.members.contains { Self.protectedNames.contains($0.name) }
+    }
+
+    func terminate(_ g: ProcGroup, force: Bool) {
+        guard !isProtected(g) else {
+            flash(L("Sistem süreci, sonlandırılamaz"))
+            return
+        }
+        var failed = false
+        var denied = false
+        func send(_ pid: Int32, _ sig: Int32) {
+            if kill(pid, sig) != 0 && errno != ESRCH {
+                failed = true
+                if errno == EPERM { denied = true }
+            }
+        }
+        if let app = NSRunningApplication(processIdentifier: g.pid), app.bundleURL != nil {
+            if force {
+                if !app.forceTerminate() { send(g.pid, SIGKILL) }
+                // Uygulamadan bağımsız kalan yardımcıları da kapat.
+                for m in g.members where m.pid != g.pid { send(m.pid, SIGKILL) }
+            } else if !app.terminate() {
+                send(g.pid, SIGTERM)
+            }
+        } else {
+            for m in g.members { send(m.pid, force ? SIGKILL : SIGTERM) }
+        }
+        if !failed {
+            flash(force ? L("%@ zorla kapatıldı", g.name) : L("%@ kapatılması istendi", g.name))
+        } else {
+            flash(denied ? L("İzin reddedildi: %@ başka bir kullanıcıya ya da sisteme ait", g.name)
+                         : L("%@ sonlandırılamadı", g.name))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshNow() }
+    }
+
+    func flash(_ text: String) {
+        message = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.message == text { self?.message = nil }
+        }
     }
 
     /// 100 üzerinden basit sağlık puanı ve puanı düşüren etkenler.
@@ -345,78 +672,114 @@ final class StatusModel: ObservableObject {
         }
         if snap.uptime > 14 * 86_400 { f.append(.init(text: L("Uzun süredir yeniden başlatılmadı"), penalty: 5)) }
         if let h = snap.battery?.health, h < 80 { f.append(.init(text: L("Pil sağlığı düşük (%@)", pct(h)), penalty: 10)) }
-        return (max(0, 100 - f.reduce(0) { $0 + $1.penalty }), f)
+        return (max(0, 100 - f.reduce(0) { $0 + $1.penalty }), f.sorted { $0.penalty > $1.penalty })
     }
 }
 
 // MARK: - Görünüm
 
+struct TerminateRequest: Identifiable {
+    let group: ProcGroup
+    let force: Bool
+    var id: String { group.id + (force ? "!" : "") }
+}
+
 struct StatusView: View {
     @ObservedObject var model: StatusModel
+    @State private var explain: ProcGroup?
+    @State private var confirm: TerminateRequest?
 
-    private let columns = [GridItem(.adaptive(minimum: 250, maximum: .infinity), spacing: 14)]
+    private let columns = [GridItem(.adaptive(minimum: 160, maximum: .infinity), spacing: 12)]
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                header
-                LazyVGrid(columns: columns, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                LazyVGrid(columns: columns, spacing: 12) {
+                    healthCard
                     cpuCard
+                    gpuCard
                     memoryCard
+                    if let b = model.snap.battery { batteryCard(b) }
                     diskCard
                     networkCard
-                    if let b = model.snap.battery { batteryCard(b) }
                     thermalCard
                 }
-                processesCard
+                ProcessTable(model: model, explain: $explain, confirm: $confirm)
             }
-            .padding(20)
+            .padding(16)
         }
         .navigationTitle(L("Durum"))
         .onAppear { model.start() }
         .onDisappear { model.stop() }
+        .sheet(item: $explain) { g in
+            ProcessExplainView(group: g, model: model, confirm: $confirm) { explain = nil }
+        }
+        .confirmationDialog(confirmTitle, isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
+                            titleVisibility: .visible, presenting: confirm) { c in
+            Button(c.force ? L("Zorla Çık") : L("Sonlandır"), role: .destructive) {
+                model.terminate(c.group, force: c.force)
+                confirm = nil
+            }
+            Button(L("Vazgeç"), role: .cancel) { confirm = nil }
+        } message: { c in
+            Text(c.force ? L("Süreç hemen kapatılır. Kaydedilmemiş çalışmalar kaybolur.")
+                         : L("Sürecin kapanması istenir. Kaydedilmemiş çalışmalar kaybolabilir."))
+        }
     }
 
-    // Sağlık puanı
-    private var header: some View {
+    private var confirmTitle: String {
+        guard let c = confirm else { return "" }
+        return c.force ? L("%@ zorla kapatılsın mı?", c.group.name) : L("%@ sonlandırılsın mı?", c.group.name)
+    }
+
+    // MARK: Kartlar
+
+    private var healthCard: some View {
         let h = model.health
         let color: Color = h.score >= 90 ? .green : h.score >= 75 ? .teal : h.score >= 55 ? .orange : .red
         let label = h.score >= 90 ? L("Mükemmel") : h.score >= 75 ? L("İyi") : h.score >= 55 ? L("Orta") : L("İlgi gerekiyor")
-        return HStack(spacing: 18) {
-            ZStack {
-                Circle().stroke(color.opacity(0.18), lineWidth: 10)
-                Circle().trim(from: 0, to: model.ready ? CGFloat(h.score) / 100 : 0)
-                    .stroke(color, style: StrokeStyle(lineWidth: 10, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .animation(.easeOut(duration: 0.6), value: h.score)
-                Text(model.ready ? "\(h.score)" : "–").font(.system(size: 30, weight: .bold, design: .rounded))
-            }
-            .frame(width: 92, height: 92)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(label).font(.title2.weight(.semibold))
-                if h.factors.isEmpty {
-                    Label(L("Şu anki değerler normal"), systemImage: "checkmark.seal").foregroundStyle(.secondary)
-                } else {
-                    ForEach(h.factors) { f in
-                        Label(L("%@, −%ld puan", f.text, f.penalty), systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.secondary).font(.callout)
-                    }
+        return StatCard(icon: "heart.text.square", title: L("Sağlık"), badge: model.chip, tint: color) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 6) {
+                    BigValue(value: model.ready ? "\(h.score)" : "–", unit: label)
+                    Text(h.factors.first?.text ?? L("Şu anki değerler normal"))
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(2)
                 }
-                Text(model.hardware).font(.caption).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
-                Text(L("Açık kalma süresi: %@", duration(model.snap.uptime))).font(.caption).foregroundStyle(.tertiary)
+                Spacer(minLength: 4)
+                ZStack {
+                    Circle().stroke(color.opacity(0.18), lineWidth: 8)
+                    Circle().trim(from: 0, to: model.ready ? CGFloat(h.score) / 100 : 0)
+                        .stroke(color, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .animation(.easeOut(duration: 0.6), value: h.score)
+                    Image(systemName: h.factors.isEmpty ? "checkmark" : "exclamationmark")
+                        .font(.system(size: 18, weight: .bold)).foregroundStyle(color)
+                }
+                .frame(width: 46, height: 46)
             }
-            Spacer()
+        } footer: {
+            Text(L("Açık kalma süresi: %@", statusDuration(model.snap.uptime)))
         }
-        .padding(16)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var cpuCard: some View {
         let s = model.snap
-        let loadWord = s.cpu < 0.15 ? L("boşta") : s.cpu < 0.5 ? L("normal") : s.cpu < 0.8 ? L("meşgul") : L("çok yoğun")
-        return MetricCard(icon: "cpu", title: L("İşlemci"), value: percent(s.cpu), tint: .blue,
-                          subtitle: L("Yük ortalaması %@ · %@", String(format: "%.2f", s.load), loadWord)) {
-            Sparkline(values: model.cpuHistory, maxValue: 1, color: .blue)
+        return StatCard(icon: "cpu", title: L("İşlemci"), badge: s.cpuTemp.map(temp), tint: .blue) {
+            BigValue(value: number(s.cpu * 100), unit: "%")
+            CoreBars(values: s.cores)
+        } footer: {
+            Text("\(loadWord(s.cpu)) · \(model.coreInfo)")
+        }
+    }
+
+    private var gpuCard: some View {
+        let s = model.snap
+        return StatCard(icon: "square.stack.3d.up", title: L("GPU"),
+                        badge: SystemSampler.gpuCores.map { L("%ld çekirdek", $0) }, tint: .mint) {
+            BigValue(value: s.gpu.map { number($0 * 100) } ?? "–", unit: "%")
+            Sparkline(values: model.gpuHistory, maxValue: 1, color: .mint)
+        } footer: {
+            Text(s.gpu.map(loadWord) ?? L("Ölçülemiyor"))
         }
     }
 
@@ -424,160 +787,193 @@ struct StatusView: View {
         let s = model.snap
         let pressure = s.pressure >= 4 ? L("Baskı kritik") : s.pressure >= 2 ? L("Baskı yüksek") : L("Baskı normal")
         let tint: Color = s.pressure >= 4 ? .red : s.pressure >= 2 ? .orange : .purple
-        return MetricCard(icon: "memorychip", title: L("Bellek"),
-                          value: "\(formatBytes(s.memUsed)) / \(formatBytes(s.memTotal))", tint: tint,
-                          subtitle: [pressure, L("%@ takas", formatBytes(s.swapUsed))].joined(separator: " · ")) {
+        let used = s.memTotal > 0 ? Double(s.memUsed) / Double(s.memTotal) : 0
+        return StatCard(icon: "memorychip", title: L("Bellek"), badge: pressure, badgeTint: s.pressure >= 2 ? tint : nil,
+                        tint: tint) {
+            BigValue(value: model.ready ? number(used * 100) : "–", unit: "%")
             Sparkline(values: model.memHistory, maxValue: 1, color: tint)
-            Text(L("Uygulama %@ · Sabit %@ · Sıkıştırılmış %@", formatBytes(s.memApp), formatBytes(s.memWired),
-                   formatBytes(s.memCompressed)))
-                .font(.caption2).foregroundStyle(.secondary)
+                .help(L("Uygulama %@ · Sabit %@ · Sıkıştırılmış %@", formatBytes(s.memApp), formatBytes(s.memWired),
+                        formatBytes(s.memCompressed)))
+        } footer: {
+            Text("\(formatBytes(s.memUsed)) / \(formatBytes(s.memTotal)) · " + L("%@ takas", formatBytes(s.swapUsed)))
+        }
+    }
+
+    private func batteryCard(_ b: BatteryInfo) -> some View {
+        let tint: Color = b.percent <= 15 ? .red : b.percent <= 30 ? .orange : .green
+        var state = b.charging ? L("Şarj oluyor") : b.pluggedIn ? (b.percent >= 95 ? L("Dolu") : L("Prize takılı")) : L("Pilde")
+        if let m = b.minutesLeft {
+            let d = statusDuration(Double(m) * 60)
+            state += " · " + (b.charging ? L("%@ sonra dolu", d) : L("%@ kaldı", d))
+        }
+        var power: String?
+        if let w = b.adapterWatts { power = "⚡\(w)W" } else if let d = b.drawWatts { power = String(format: "−%.1fW", d) }
+        var extra: [String] = []
+        if let c = b.cycles { extra.append(L("%ld döngü", c)) }
+        if let t = b.temperature { extra.append(temp(t)) }
+        return StatCard(icon: b.charging ? "battery.100.bolt" : "battery.75", title: L("Pil"),
+                        badge: b.health.map { L("Sağlık %@", pct($0)) }, tint: tint) {
+            HStack(alignment: .firstTextBaseline) {
+                BigValue(value: "\(b.percent)", unit: "%")
+                if let power { Text(power).font(.callout.weight(.medium)).foregroundStyle(.secondary) }
+            }
+            ProgressView(value: Double(b.percent), total: 100).tint(tint)
+            Text(([state] + extra).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        } footer: {
+            Text(model.topDrain.map { L("Şu an en çok tüketen: %@", $0.name) } ?? " ")
         }
     }
 
     private var diskCard: some View {
         let s = model.snap
-        let used = s.diskTotal > 0 ? Double(s.diskTotal - s.diskFree) / Double(s.diskTotal) : 0
+        let usedBytes = s.diskTotal - s.diskFree
+        let used = s.diskTotal > 0 ? Double(usedBytes) / Double(s.diskTotal) : 0
         let tint: Color = used > 0.9 ? .red : used > 0.8 ? .orange : .teal
-        return MetricCard(icon: "internaldrive", title: L("Disk"), value: L("%@ boş", formatBytes(s.diskFree)), tint: tint,
-                          subtitle: L("Okuma %@ · Yazma %@", rate(s.diskRead), rate(s.diskWrite))) {
+        let parts = s.diskTotal > 0 ? formatBytes(s.diskFree).split(separator: " ", maxSplits: 1) : ["–"]
+        return StatCard(icon: "internaldrive", title: L("Boş alan"), badge: s.diskTotal > 0 ? formatBytes(s.diskTotal) : nil,
+                        tint: tint) {
+            BigValue(value: parts.first.map(String.init) ?? "–", unit: parts.count > 1 ? String(parts[1]) : "")
             ProgressView(value: used).tint(tint)
-            Text(L("%@ / %@ kullanılıyor", formatBytes(s.diskTotal - s.diskFree), formatBytes(s.diskTotal)))
-                .font(.caption2).foregroundStyle(.secondary)
+            Text(L("Okuma %@ · Yazma %@", statusRate(s.diskRead), statusRate(s.diskWrite)))
+                .font(.caption).foregroundStyle(.secondary)
+        } footer: {
+            Text(L("%@ kullanılıyor · %@", formatBytes(usedBytes), pct(Int((used * 100).rounded()))))
         }
     }
 
     private var networkCard: some View {
         let s = model.snap
-        let peak = max(1, (model.downHistory + model.upHistory).max() ?? 1)
-        return MetricCard(icon: "network", title: L("Ağ"), value: "↓ \(rate(s.netDown))", tint: .indigo,
-                          subtitle: L("Gönderme %@", rate(s.netUp))) {
+        let peak = max(1024, (model.downHistory + model.upHistory).max() ?? 1)
+        let parts = statusRate(s.netDown).split(separator: " ", maxSplits: 1)
+        let bigValue = s.netDown < 1024 ? "< 1" : (parts.first.map(String.init) ?? "0")
+        let bigUnit = s.netDown < 1024 ? "KB" + L("/sn") : (parts.count > 1 ? String(parts[1]) : "")
+        return StatCard(icon: "network", title: L("Ağ"), badge: model.interface.isEmpty ? nil : model.interface, tint: .indigo) {
+            BigValue(value: bigValue, unit: bigUnit)
             ZStack {
                 Sparkline(values: model.downHistory, maxValue: peak, color: .indigo)
                 Sparkline(values: model.upHistory, maxValue: peak, color: .pink, filled: false)
             }
-        }
-    }
-
-    private func batteryCard(_ b: BatteryInfo) -> some View {
-        let state = b.charging ? L("Şarj oluyor") : b.pluggedIn ? L("Prize takılı") : L("Pilde")
-        var detail = [state]
-        if let m = b.minutesLeft {
-            detail.append(b.charging ? L("%@ sonra dolu", duration(Double(m) * 60)) : L("%@ kaldı", duration(Double(m) * 60)))
-        }
-        var extra: [String] = []
-        if let h = b.health { extra.append(L("Sağlık %@", pct(h))) }
-        if let c = b.cycles { extra.append(L("%ld döngü", c)) }
-        if let t = b.temperature { extra.append(String(format: "%.1f °C", t)) }
-        let tint: Color = b.percent <= 15 ? .red : b.percent <= 30 ? .orange : .green
-        return MetricCard(icon: b.charging ? "battery.100.bolt" : "battery.75", title: L("Pil"), value: pct(b.percent),
-                          tint: tint, subtitle: detail.joined(separator: " · ")) {
-            ProgressView(value: Double(b.percent), total: 100).tint(tint)
-            if !extra.isEmpty { Text(extra.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
+        } footer: {
+            HStack(spacing: 10) {
+                Text(L("↓ İndirme")).foregroundStyle(.indigo)
+                Text(L("↑ Gönderme %@", statusRate(s.netUp))).foregroundStyle(.pink)
+            }
         }
     }
 
     private var thermalCard: some View {
-        let t = model.snap.thermal
-        let (text, tint): (String, Color) = switch t {
+        let s = model.snap
+        let (text, tint): (String, Color) = switch s.thermal {
         case .critical: (L("Çok sıcak"), .red)
         case .serious: (L("Sıcak"), .orange)
         case .fair: (L("Ilık"), .yellow)
         default: (L("Normal"), .green)
         }
-        return MetricCard(icon: "thermometer.medium", title: L("Isı durumu"), value: text, tint: tint,
-                          subtitle: L("macOS'un bildirdiği ısı düzeyi")) {
-            HStack(spacing: 4) {
-                ForEach(0..<4) { i in
-                    Capsule().fill(i <= t.rawValue ? tint : Color.secondary.opacity(0.2)).frame(height: 6)
-                }
+        let cpuT = s.cpuTemp ?? 0
+        return StatCard(icon: "thermometer.medium", title: L("Isı"), badge: text, badgeTint: s.thermal == .nominal ? nil : tint,
+                        tint: tint) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                BigValue(value: s.cpuTemp.map { String(format: "%.0f", $0) } ?? "–", unit: "° " + L("CPU"))
+                BigValue(value: s.socTemp.map { String(format: "%.0f", $0) } ?? "–", unit: "° " + L("SoC"), small: true)
             }
+            ProgressView(value: min(1, cpuT / 100)).tint(cpuT > 85 ? .red : cpuT > 70 ? .orange : .green)
+        } footer: {
+            Text(model.tempPeak.map { L("%@ · 5 dk en yüksek %@", model.chip, temp($0)) } ?? model.chip)
         }
     }
 
-    private var processesCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label(L("En çok işlemci kullananlar"), systemImage: "list.number").font(.headline)
-                Spacer()
-                Text(L("%@ = bir çekirdeğin tamamı", pct(100))).font(.caption).foregroundStyle(.secondary)
-            }
-            if model.snap.processes.isEmpty {
-                Text(L("Ölçülüyor…")).foregroundStyle(.secondary)
-            }
-            ForEach(model.snap.processes) { p in
-                let app = NSRunningApplication(processIdentifier: p.pid)
-                HStack(spacing: 10) {
-                    Group {
-                        if let icon = app?.icon { Image(nsImage: icon).resizable() }
-                        else { Image(systemName: "gearshape").foregroundStyle(.secondary) }
-                    }
-                    .frame(width: 20, height: 20)
-                    Text(app?.localizedName ?? p.name).lineLimit(1)
-                    Spacer()
-                    Text(formatBytes(p.memory)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                        .frame(width: 80, alignment: .trailing)
-                    Text(decimalPercent(p.cpu)).font(.callout.monospacedDigit())
-                        .foregroundStyle(p.cpu > 80 ? .orange : .primary)
-                        .frame(width: 64, alignment: .trailing)
-                }
-                .contextMenu {
-                    if let url = app?.bundleURL { Button(L("Finder'da Göster")) { FS.reveal(url) } }
-                    if let app, app.activationPolicy == .regular {
-                        Button(L("Çık")) { app.terminate() }
-                    }
-                }
-            }
-        }
-        .padding(16)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
-    }
+    // MARK: Biçimlendirme
 
-    private func decimalPercent(_ v: Double) -> String {
-        let n = v.formatted(.number.precision(.fractionLength(1)).locale(Lang.locale))
-        return Lang.current == "tr" ? "%" + n : n + "%"
-    }
-
-    private func percent(_ v: Double) -> String { pct(Int((v * 100).rounded())) }
-
-    private func rate(_ bps: Double) -> String {
-        bps < 1024 ? "0 KB" + L("/sn") : formatBytes(Int64(bps)) + L("/sn")
-    }
-
-    private func duration(_ seconds: TimeInterval) -> String {
-        let f = DateComponentsFormatter()
-        f.allowedUnits = seconds >= 86_400 ? [.day, .hour] : [.hour, .minute]
-        f.unitsStyle = .abbreviated
-        f.maximumUnitCount = 2
-        var cal = Calendar.current
-        cal.locale = Lang.locale
-        f.calendar = cal
-        return f.string(from: max(60, seconds)) ?? "–"
+    private func number(_ v: Double) -> String { String(Int(v.rounded())) }
+    private func temp(_ v: Double) -> String { String(format: "%.0f°C", v) }
+    private func loadWord(_ v: Double) -> String {
+        v < 0.15 ? L("boşta") : v < 0.5 ? L("normal") : v < 0.8 ? L("meşgul") : L("çok yoğun")
     }
 }
 
-struct MetricCard<Content: View>: View {
+func statusRate(_ bps: Double) -> String {
+    bps < 1024 ? "< 1 KB" + L("/sn") : formatBytes(Int64(bps)) + L("/sn")
+}
+
+func statusDuration(_ seconds: TimeInterval) -> String {
+    let f = DateComponentsFormatter()
+    f.allowedUnits = seconds >= 86_400 ? [.day, .hour] : [.hour, .minute]
+    f.unitsStyle = .short
+    f.maximumUnitCount = 2
+    var cal = Calendar.current
+    cal.locale = Lang.locale
+    f.calendar = cal
+    return f.string(from: max(60, seconds)) ?? "–"
+}
+
+/// Yüzde: Türkçede "%45", İngilizcede "45%".
+func pct(_ v: Int) -> String { Lang.current == "tr" ? "%\(v)" : "\(v)%" }
+
+// MARK: - Kart bileşenleri
+
+struct StatCard<Content: View, Footer: View>: View {
     let icon: String
     let title: String
-    let value: String
+    var badge: String?
+    var badgeTint: Color?
     let tint: Color
-    let subtitle: String
     @ViewBuilder let content: Content
+    @ViewBuilder let footer: Footer
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
                 Image(systemName: icon).foregroundStyle(tint)
-                Text(title).font(.headline)
+                Text(title.uppercased(with: Lang.locale)).font(.caption.weight(.bold)).kerning(0.8)
                 Spacer()
+                if let badge {
+                    Text(badge).font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background((badgeTint ?? .secondary).opacity(0.15), in: RoundedRectangle(cornerRadius: 5))
+                        .foregroundStyle(badgeTint ?? .secondary)
+                        .lineLimit(1)
+                }
             }
-            Text(value).font(.system(size: 22, weight: .semibold, design: .rounded)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.7)
-            Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             content
+            Spacer(minLength: 0)
+            footer.font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: 176, alignment: .topLeading)
         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.separator.opacity(0.5)))
+    }
+}
+
+struct BigValue: View {
+    let value: String
+    let unit: String
+    var small = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(value).font(.system(size: small ? 22 : 34, weight: .semibold, design: .rounded)).monospacedDigit()
+            Text(unit).font(small ? .callout : .title3).foregroundStyle(.secondary)
+        }
+        .lineLimit(1).minimumScaleFactor(0.6)
+    }
+}
+
+/// Çekirdek başına kullanım çubukları (yüksekten düşüğe).
+struct CoreBars: View {
+    let values: [Double]
+
+    var body: some View {
+        let sorted = values.sorted(by: >)
+        HStack(alignment: .bottom, spacing: 3) {
+            ForEach(Array(sorted.enumerated()), id: \.offset) { _, v in
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(v > 0.8 ? Color.orange : Color.blue.opacity(0.75))
+                    .frame(height: max(3, 34 * v))
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: 34, alignment: .bottom)
     }
 }
 
@@ -604,7 +1000,7 @@ struct Sparkline: View {
                         p.addLine(to: CGPoint(x: last.x, y: geo.size.height))
                         p.closeSubpath()
                     }
-                    .fill(color.opacity(0.15))
+                    .fill(LinearGradient(colors: [color.opacity(0.3), color.opacity(0.02)], startPoint: .top, endPoint: .bottom))
                 }
                 Path { p in
                     guard let first = points.first else { return }
@@ -617,6 +1013,3 @@ struct Sparkline: View {
         .frame(height: 34)
     }
 }
-
-/// Yüzde: Türkçede "%45", İngilizcede "45%".
-func pct(_ v: Int) -> String { Lang.current == "tr" ? "%\(v)" : "\(v)%" }
