@@ -37,6 +37,9 @@ final class AppsModel: ObservableObject {
 
     @Published var apps: [AppEntry] = []
     @Published var loading = false
+    /// Arka planda yüklenen uygulama ikonları; gelene kadar genel uygulama ikonu gösterilir.
+    @Published var icons: [String: NSImage] = [:]
+    static let placeholderIcon = NSWorkspace.shared.icon(for: .applicationBundle)
     @Published var search = ""
     @Published var sort: Sort = .name
     @Published var selection: AppEntry.ID?
@@ -70,6 +73,17 @@ final class AppsModel: ObservableObject {
             let found = await Task.detached { Self.findApps() }.value
             apps = found
             loading = false
+            // İkonları aynı anda yükle, tek seferde yansıt.
+            let loaded = await Task.detached(priority: .userInitiated) { () -> [String: NSImage] in
+                var out: [String: NSImage] = [:]
+                let lock = NSLock()
+                DispatchQueue.concurrentPerform(iterations: found.count) { i in
+                    let img = IconCache.icon(found[i].url.path)
+                    lock.lock(); out[found[i].id] = img; lock.unlock()
+                }
+                return out
+            }.value
+            icons = loaded
             // Boyutları arka planda ölç, aynı anda en fazla 4 uygulama.
             await withTaskGroup(of: (String, Int64).self) { group in
                 var it = found.makeIterator()
@@ -77,13 +91,31 @@ final class AppsModel: ObservableObject {
                     if let a = it.next() { group.addTask { (a.id, await FS.sizeAsync(of: a.url)) } }
                 }
                 for _ in 0..<4 { next() }
+                // Sonuçları biriktirip en fazla 0,3 sn'de bir yansıt; her sonuçta listeyi yeniden çizme.
+                var pending: [String: Int64] = [:]
+                var last = Date()
                 for await (id, size) in group {
-                    if let i = apps.firstIndex(where: { $0.id == id }) { apps[i].size = size }
+                    pending[id] = size
+                    if Date().timeIntervalSince(last) > 0.3 {
+                        applySizes(pending); pending = [:]; last = Date()
+                    }
                     next()
                 }
+                applySizes(pending)
             }
         }
     }
+
+    private func applySizes(_ sizes: [String: Int64]) {
+        guard !sizes.isEmpty else { return }
+        var list = apps
+        for (id, size) in sizes {
+            if let i = list.firstIndex(where: { $0.id == id }) { list[i].size = size }
+        }
+        apps = list  // tek yayın, tek yeniden çizim
+    }
+
+    nonisolated static func debugFindApps() -> [AppEntry] { findApps() }
 
     nonisolated private static func findApps() -> [AppEntry] {
         let roots = [URL(fileURLWithPath: "/Applications"), FS.home.appendingPathComponent("Applications")]
@@ -133,64 +165,203 @@ final class AppsModel: ObservableObject {
         }
     }
 
-    /// Uygulamaya ait ~/Library artıklarını paket kimliği ve ada göre bulur.
+    /// Uygulamaya ait artıkları bulur: ~/Library, ana klasördeki yapılandırma klasörleri ve /Library.
+    /// Paket kimliğiyle eşleşenler güvenli; adla eşleşenler ve kullanıcı verisi "gözden geçir" olarak işaretlenir.
     nonisolated static func findRemnants(for app: AppEntry) -> [Remnant] {
+        let fm = FileManager.default
         let lib = FS.library
-        let id = app.bundleID
-        let lid = id.lowercased()
-        let name = app.url.deletingPathExtension().lastPathComponent
-        // Kısa veya genel adlarla eşleşme yanlış dosya silebilir.
-        let nameUsable = name.count >= 4 && !["google", "microsoft", "adobe", "apple", "mozilla"].contains(name.lowercased())
-        var out: [URL: Remnant] = [:]
+        let sysLib = URL(fileURLWithPath: "/Library")
+        let lid = app.bundleID.lowercased()
+        let info = NSDictionary(contentsOf: app.url.appendingPathComponent("Contents/Info.plist"))
+        let executable = (info?["CFBundleExecutable"] as? String) ?? ""
 
+        // Ad varyantları: "Visual Studio Code" → visual studio code, visualstudiocode, visual-studio-code
+        let generic: Set<String> = ["google", "microsoft", "adobe", "apple", "mozilla", "electron", "helper", "update",
+                                    "updater", "app", "application", "data", "cache", "caches", "config", "settings",
+                                    "tools", "user", "shared", "common", "launcher", "main", "default", "code"]
+        let cliTools = Self.commandLineTools()
+        // Çalıştırılabilir dosya adı, aynı adlı bir komut satırı aracı yoksa kullanılır
+        // ("Claude Code URL Handler"ın çalıştırılabiliri "claude" CLI ile çakışır).
+        var sources = [app.url.deletingPathExtension().lastPathComponent, app.name]
+        if !executable.isEmpty, !cliTools.contains(executable.lowercased()) { sources.append(executable) }
+        var names = Set<String>()
+        for raw in sources {
+            let n = raw.lowercased().trimmingCharacters(in: .whitespaces)
+            guard n.count >= 4 else { continue }
+            names.insert(n)
+            names.insert(n.replacingOccurrences(of: " ", with: ""))
+            names.insert(n.replacingOccurrences(of: " ", with: "-"))
+            names.insert(n.replacingOccurrences(of: " ", with: "_"))
+        }
+        // Paket kimliğinin son parçası da ad sayılır: com.openai.codex → "codex", org.filezilla-project.filezilla → "filezilla"
+        let weakLast: Set<String> = ["desktop", "client", "macos", "agent", "player", "editor", "studio", "browser",
+                                     "viewer", "manager", "assistant", "mobile", "pro", "lite", "beta"]
+        if let last = lid.split(separator: ".").last, last.count >= 5, !weakLast.contains(String(last)) {
+            names.insert(String(last))
+        }
+        names.subtract(generic)
+        let unixNames = names
+
+        var out: [String: Remnant] = [:]
         func add(_ url: URL, _ kind: String, _ safety: Safety) {
-            guard FS.exists(url), out[url] == nil, !FS.isProtected(url) else { return }
-            out[url] = Remnant(url: url, kind: kind, safety: safety, size: 0, selected: safety == .safe)
+            let path = url.standardizedFileURL.path
+            guard out[path] == nil, fm.fileExists(atPath: path), !FS.isProtected(url),
+                  !path.hasPrefix(app.url.path) else { return }
+            out[path] = Remnant(url: url, kind: kind, safety: safety, size: 0, selected: safety == .safe)
+        }
+        func isID(_ fileName: String) -> Bool {
+            let n = fileName.lowercased()
+            let stem = (n as NSString).deletingPathExtension
+            return n == lid || stem == lid || n.hasPrefix(lid + ".")
+        }
+        func isName(_ fileName: String) -> Bool { names.contains(fileName.lowercased()) }
+        func isUnixName(_ fileName: String) -> Bool { unixNames.contains(fileName.lowercased()) }
+        /// ~/.config, ~/.foo gibi klasörler: aynı adlı bir komut satırı aracı varsa ona aittir, dokunma.
+        func addUnix(_ url: URL, _ matched: String, _ kind: String, _ safety: Safety) {
+            let key = matched.lowercased().replacingOccurrences(of: ".", with: "")
+            if cliTools.contains(key) {
+                add(url, "Komut satırı aracıyla paylaşılıyor", .blocked)
+            } else {
+                add(url, kind, safety)
+            }
         }
 
-        /// Bir klasörde paket kimliğiyle (veya kimlik + ".") başlayan öğeler.
-        func scan(_ dir: String, _ kind: String, _ safety: Safety, byName: Bool = false, nameSafety: Safety = .review) {
-            let base = lib.appendingPathComponent(dir)
+        /// Bir klasörün doğrudan içeriğini paket kimliği ve (isteğe bağlı) ada göre tara.
+        func scan(_ base: URL, _ kind: String, id idSafety: Safety, name nameSafety: Safety? = nil) {
             for c in FS.children(of: base) ?? [] {
+                if isID(c.lastPathComponent) { add(c, kind, idSafety) }
+                else if let ns = nameSafety, isName(c.lastPathComponent) { add(c, kind, ns) }
+            }
+        }
+
+        // ~/Library
+        scan(lib.appendingPathComponent("Application Support"), "Uygulama verisi", id: .review, name: .review)
+        scan(lib.appendingPathComponent("Caches"), "Önbellek", id: .safe, name: .safe)
+        scan(lib.appendingPathComponent("Preferences"), "Tercihler", id: .safe)
+        scan(lib.appendingPathComponent("Preferences/ByHost"), "Tercihler", id: .safe)
+        scan(lib.appendingPathComponent("Containers"), "Kapsayıcı", id: .review)
+        scan(lib.appendingPathComponent("Saved Application State"), "Kayıtlı durum", id: .safe)
+        scan(lib.appendingPathComponent("HTTPStorages"), "Web depolama", id: .safe)
+        scan(lib.appendingPathComponent("WebKit"), "Web verisi", id: .safe)
+        scan(lib.appendingPathComponent("Cookies"), "Çerezler", id: .safe)
+        scan(lib.appendingPathComponent("Logs"), "Günlük", id: .safe, name: .safe)
+        scan(lib.appendingPathComponent("Application Scripts"), "Uygulama betikleri", id: .safe)
+        scan(lib.appendingPathComponent("LaunchAgents"), "Arka plan görevi", id: .safe)
+
+        // Şirket klasörü içindeki uygulama klasörü: ~/Library/Application Support/Firma/Uygulama
+        for company in FS.children(of: lib.appendingPathComponent("Application Support")) ?? []
+        where FS.isDirectory(company) && !isID(company.lastPathComponent) && !isName(company.lastPathComponent) {
+            for c in FS.children(of: company) ?? [] where isName(c.lastPathComponent) || isID(c.lastPathComponent) {
+                add(c, "Uygulama verisi", .review)
+            }
+        }
+
+        // Grup kapsayıcıları: TAKIM.com.firma.uygulama; başka uygulamalarla paylaşılabilir.
+        for c in FS.children(of: lib.appendingPathComponent("Group Containers")) ?? [] {
+            let n = c.lastPathComponent.lowercased()
+            if n.hasSuffix("." + lid) || n == "group." + lid { add(c, "Grup kapsayıcı", .review) }
+        }
+
+        // Çökme raporları: Uygulama-2026-…ips, Uygulama_2026-…crash
+        for dir in [lib.appendingPathComponent("Logs/DiagnosticReports"),
+                    lib.appendingPathComponent("Application Support/CrashReporter")] {
+            for c in FS.children(of: dir) ?? [] {
                 let n = c.lastPathComponent.lowercased()
-                let stem = (n as NSString).deletingPathExtension
-                if n == lid || stem == lid || n.hasPrefix(lid + ".") {
-                    add(c, kind, safety)
-                } else if byName, nameUsable, n == name.lowercased() {
-                    add(c, kind, nameSafety)
+                if names.contains(where: { n.hasPrefix($0 + "-") || n.hasPrefix($0 + "_") || n.hasPrefix($0 + ".") }) {
+                    add(c, "Çökme raporu", .safe)
                 }
             }
         }
 
-        scan("Application Support", "Uygulama verisi", .review, byName: true)
-        scan("Caches", "Önbellek", .safe, byName: true, nameSafety: .safe)
-        scan("Preferences", "Tercihler", .safe)
-        scan("Preferences/ByHost", "Tercihler", .safe)
-        scan("Containers", "Kapsayıcı", .review)
-        scan("Saved Application State", "Kayıtlı durum", .safe)
-        scan("HTTPStorages", "Web depolama", .safe)
-        scan("WebKit", "Web verisi", .safe)
-        scan("Cookies", "Çerezler", .safe)
-        scan("Logs", "Günlük", .safe, byName: true, nameSafety: .safe)
-        scan("Application Scripts", "Uygulama betikleri", .safe)
-        scan("LaunchAgents", "Arka plan görevi", .safe)
+        // Eklentiler: içindeki Info.plist'in paket kimliği uygulamanınkiyle başlıyorsa
+        let pluginDirs = ["Internet Plug-Ins", "QuickLook", "Services", "PreferencePanes", "Screen Savers", "Spotlight",
+                          "Audio/Plug-Ins/Components", "Audio/Plug-Ins/VST", "Audio/Plug-Ins/VST3", "Audio/Plug-Ins/HAL",
+                          "Input Methods", "Mail/Bundles", "Address Book Plug-Ins", "ColorPickers", "Automator"]
+        for root in [lib, sysLib] {
+            for d in pluginDirs {
+                for c in FS.children(of: root.appendingPathComponent(d)) ?? [] {
+                    let pid = (NSDictionary(contentsOf: c.appendingPathComponent("Contents/Info.plist"))?["CFBundleIdentifier"]
+                               as? String)?.lowercased()
+                    if let pid, pid == lid || pid.hasPrefix(lid + ".") || isID(c.lastPathComponent) {
+                        add(c, root == lib ? "Eklenti" : "Sistem eklentisi", .safe)
+                    }
+                }
+            }
+        }
 
-        // Grup kapsayıcıları: TAKIM.com.firma.uygulama biçimi; başka uygulamalarla paylaşılabilir.
-        for c in FS.children(of: lib.appendingPathComponent("Group Containers")) ?? [] {
+        // Başlangıç ögeleri: plist içindeki Label paket kimliğiyle başlıyorsa
+        for (dir, kind) in [(lib.appendingPathComponent("LaunchAgents"), "Arka plan görevi"),
+                            (sysLib.appendingPathComponent("LaunchAgents"), "Sistem görevi"),
+                            (sysLib.appendingPathComponent("LaunchDaemons"), "Sistem görevi")] {
+            for c in FS.children(of: dir) ?? [] where c.pathExtension == "plist" {
+                if isID(c.lastPathComponent) {
+                    add(c, kind, .safe)
+                } else if let label = (NSDictionary(contentsOf: c)?["Label"] as? String)?.lowercased(),
+                          label == lid || label.hasPrefix(lid + ".") {
+                    add(c, kind, .safe)
+                }
+            }
+        }
+
+        // Ana klasördeki yapılandırma ve veri klasörleri (Unix tarzı)
+        let home = FS.home
+        for c in FS.children(of: home.appendingPathComponent(".config")) ?? []
+        where isUnixName(c.lastPathComponent) || isID(c.lastPathComponent) {
+            addUnix(c, c.lastPathComponent, "Yapılandırma", .review)
+        }
+        for c in FS.children(of: home) ?? [] where c.lastPathComponent.hasPrefix(".") {
+            let n = String(c.lastPathComponent.dropFirst())
+            if isUnixName(n) || isID(n) { addUnix(c, n, "Yapılandırma", .review) }
+        }
+        for sub in [".cache", ".local/share", ".local/state"] {
+            for c in FS.children(of: home.appendingPathComponent(sub)) ?? []
+            where isUnixName(c.lastPathComponent) || isID(c.lastPathComponent) {
+                addUnix(c, c.lastPathComponent, sub == ".cache" ? "Önbellek" : "Uygulama verisi",
+                        sub == ".cache" ? .safe : .review)
+            }
+        }
+
+        // /Library (yönetici izni gerekir; silerken macOS parola sorar)
+        scan(sysLib.appendingPathComponent("Application Support"), "Sistem verisi", id: .review, name: .review)
+        scan(sysLib.appendingPathComponent("Caches"), "Sistem önbelleği", id: .safe)
+        scan(sysLib.appendingPathComponent("Preferences"), "Sistem tercihleri", id: .safe)
+        scan(sysLib.appendingPathComponent("PrivilegedHelperTools"), "Yardımcı araç", id: .safe)
+        scan(sysLib.appendingPathComponent("Logs"), "Sistem günlüğü", id: .safe, name: .safe)
+
+        // Kurulum kayıtları (.pkg ile kurulan uygulamalar)
+        for c in FS.children(of: URL(fileURLWithPath: "/private/var/db/receipts")) ?? [] {
             let n = c.lastPathComponent.lowercased()
-            if n.hasSuffix("." + lid) || n == "group." + lid {
-                add(c, "Grup kapsayıcı", .review)
-            }
+            if n.hasPrefix(lid + ".") || n.hasPrefix(lid + "pkg") { add(c, "Kurulum kaydı", .review) }
         }
-        // Başlangıç ögesi plist'lerinin içinde paket kimliği geçebilir.
-        for c in FS.children(of: lib.appendingPathComponent("LaunchAgents")) ?? [] where out[c] == nil {
-            if let d = NSDictionary(contentsOf: c), let label = d["Label"] as? String,
-               label.lowercased().hasPrefix(lid) {
-                add(c, "Arka plan görevi", .safe)
-            }
+
+        let order = ["Uygulama verisi", "Kapsayıcı", "Grup kapsayıcı", "Önbellek", "Tercihler", "Yapılandırma"]
+        return out.values.sorted {
+            let a = order.firstIndex(of: $0.kind) ?? 99, b = order.firstIndex(of: $1.kind) ?? 99
+            return a != b ? a < b : ($0.kind == $1.kind ? $0.url.path < $1.url.path : $0.kind < $1.kind)
         }
-        return out.values.sorted { $0.kind == $1.kind ? $0.url.path < $1.url.path : $0.kind < $1.kind }
     }
+
+    /// PATH'teki yaygın klasörlerde kurulu komut satırı araçlarının adları (küçük harf).
+    nonisolated static func commandLineTools() -> Set<String> {
+        let home = FS.home.path
+        let dirs = ["/usr/local/bin", "/opt/homebrew/bin", "\(home)/.local/bin", "\(home)/.npm-global/bin",
+                    "\(home)/.bun/bin", "\(home)/.cargo/bin", "\(home)/go/bin", "\(home)/bin"]
+            + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        var out = Set<String>()
+        for d in Set(dirs) where !d.hasPrefix("/System") && d != "/usr/bin" && d != "/bin" && d != "/usr/sbin" && d != "/sbin" {
+            for n in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] { out.insert(n.lowercased()) }
+        }
+        // nvm/npm global kurulumları
+        for n in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node")) ?? [] {
+            for b in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node/\(n)/bin")) ?? [] {
+                out.insert(b.lowercased())
+            }
+        }
+        return out
+    }
+
+    /// Ana klasör dışındaki (sistem) öğeler için Finder üzerinden çöpe taşıma; gerekirse yönetici parolası istenir.
+    nonisolated static func needsFinder(_ url: URL) -> Bool { !url.path.hasPrefix(FS.home.path + "/") }
 
     var selectedBytes: Int64 {
         remnants.filter(\.selected).reduce(0) { $0 + $1.size } + (removeApp ? (selectedApp?.size ?? 0) : 0)
@@ -209,7 +380,7 @@ final class AppsModel: ObservableObject {
         runningPrompt = nil
         busy = true
         summary = nil
-        let chosen = remnants.filter(\.selected)
+        let chosen = remnants.filter { $0.selected && $0.safety != .blocked }
         let alsoApp = removeApp
         Task {
             var rep = UninstallReport(appName: app.name)
@@ -235,13 +406,26 @@ final class AppsModel: ObservableObject {
                 }
             }
             status = L("%@ verileri temizleniyor", app.name)
+            // Ana klasördekiler doğrudan; başarısız olanlar ve /Library öğeleri tek seferde Finder ile
+            // (macOS gerekirse yönetici parolasını bir kez sorar).
+            var viaFinder: [Remnant] = []
             for r in chosen {
-                let failure: CleanFailure? = await Task.detached {
-                    do { try FS.trash(r.url); return nil } catch {
-                        return CleanFailure(title: L(r.kind), path: r.url.path, reason: FS.reason(for: error, url: r.url))
+                if Self.needsFinder(r.url) { viaFinder.append(r); continue }
+                let ok = await Task.detached { (try? FS.trash(r.url)) != nil }.value
+                if ok { rep.removed += 1; rep.freed += r.size } else { viaFinder.append(r) }
+            }
+            if !viaFinder.isEmpty {
+                status = L("Yönetici izni gerekebilir")
+                for r in viaFinder {
+                    do {
+                        _ = try await NSWorkspace.shared.recycle([r.url])
+                        rep.removed += 1; rep.freed += r.size
+                    } catch {
+                        rep.failures.append(.init(title: L(r.kind), path: r.url.path, reason: FS.reason(for: error, url: r.url)))
+                        // Kullanıcı parola penceresini iptal ettiyse kalanları zorlamayalım.
+                        if (error as NSError).code == NSUserCancelledError { break }
                     }
-                }.value
-                if let f = failure { rep.failures.append(f) } else { rep.removed += 1; rep.freed += r.size }
+                }
             }
             finish(rep, app: app)
         }
@@ -303,7 +487,7 @@ struct AppsView: View {
             } else {
                 List(model.visible, selection: Binding(get: { model.selection }, set: { model.select($0) })) { app in
                     HStack {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+                        Image(nsImage: model.icons[app.id] ?? AppsModel.placeholderIcon)
                             .resizable().frame(width: 28, height: 28)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(app.name).lineLimit(1)
@@ -338,7 +522,7 @@ struct AppsView: View {
         if let app = model.selectedApp {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 14) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path)).resizable().frame(width: 64, height: 64)
+                    Image(nsImage: IconCache.icon(app.url.path)).resizable().frame(width: 64, height: 64)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(app.name).font(.title2.weight(.semibold))
                         Text("\(app.version) · \(app.bundleID)").foregroundStyle(.secondary).textSelection(.enabled)
@@ -376,6 +560,8 @@ struct AppsView: View {
                                     Text(r.size > 0 ? formatBytes(r.size) : L("Boş")).monospacedDigit().foregroundStyle(.secondary)
                                 }
                             }
+                            .disabled(r.safety == .blocked)
+                            .help(r.safety == .blocked ? L("Aynı adlı bir komut satırı aracı bu klasörü kullanıyor; korunur") : r.url.path)
                             .contextMenu { Button(L("Finder'da Göster")) { FS.reveal(r.url) } }
                         }
                     } header: {
@@ -383,7 +569,7 @@ struct AppsView: View {
                             Text(L("Artıklar"))
                             Spacer()
                             Button(L("Kullanıcı verisini de sil")) {
-                                for i in model.remnants.indices { model.remnants[i].selected = true }
+                                for i in model.remnants.indices where model.remnants[i].safety != .blocked { model.remnants[i].selected = true }
                             }.buttonStyle(.link).font(.caption)
                         }
                     }

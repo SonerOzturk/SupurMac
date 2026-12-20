@@ -1,0 +1,6 @@
+"CFBundleName" = "SüpürMac";
+"CFBundleDisplayName" = "SüpürMac";
+"NSAppleEventsUsageDescription" = "Kaldırma sırasında uygulamaları kapatmak için kullanılır.";
+"NSDesktopFolderUsageDescription" = "Masaüstü klasörünün boyutunu ölçmek için.";
+"NSDocumentsFolderUsageDescription" = "Belgeler klasörünün boyutunu ölçmek için.";
+"NSDownloadsFolderUsageDescription" = "İndirilenler klasörünün boyutunu ölçmek için.";

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# SüpürMac (Türkçe) ve SupurMac (İngilizce) paketlerini build/ altına üretir.
+# build/SupurMac.app paketini üretir. Görünen ad dile göre: Türkçe "SüpürMac", diğer diller "SupurMac".
 set -euo pipefail
 cd "$(dirname "$0")"
 swift build -c release
@@ -17,15 +17,12 @@ if [[ ! -f build/AppIcon.icns || Tools/make_icon.swift -nt build/AppIcon.icns ]]
   iconutil -c icns "$ICONSET" -o build/AppIcon.icns
 fi
 
-make_app() {  # $1 görünen ad, $2 paket kimliği, $3 dil
-  local APP="build/$1.app"
-  rm -rf "$APP"
-  mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-  cp "$BIN" "$APP/Contents/MacOS/SupurMac"
-  sed -e "s#__NAME__#$1#g" -e "s#__BUNDLE_ID__#$2#g" -e "s#__LANG__#$3#g" Info.template.plist > "$APP/Contents/Info.plist"
-  cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-  codesign --force --sign - "$APP"
-  echo "Hazır: $PWD/$APP"
-}
-make_app "SüpürMac" "local.supurmac.tr" "tr"
-make_app "SupurMac" "local.supurmac.en" "en"
+APP="build/SupurMac.app"
+rm -rf "$APP" "build/SüpürMac.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/SupurMac"
+cp Info.plist "$APP/Contents/Info.plist"
+cp -R Resources/*.lproj "$APP/Contents/Resources/"
+cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+codesign --force --sign - "$APP"
+echo "Hazır: $PWD/$APP"

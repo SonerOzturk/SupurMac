@@ -16,10 +16,12 @@ A macOS cleanup utility (SwiftUI). Turkish build **SüpürMac**, English build *
 ./build.sh
 ```
 
-`build/SüpürMac.app` ve `build/SupurMac.app` üretilir (macOS 14+, Xcode 16+). Ad-hoc imzalıdır.
+`build/SupurMac.app` üretilir (macOS 14+, Xcode 16+). Ad-hoc imzalıdır. Görünen ad dile göre değişir: Türkçede **SüpürMac**, diğer dillerde **SupurMac** (Finder/Dock için sistem dili, menü ve pencere için Ayarlar'daki dil).
 
 Tarayıcıyı arayüzsüz denemek için / Scanner report without the UI:
 
 ```bash
 build/SupurMac.app/Contents/MacOS/SupurMac --scan
 ```
+
+Bir uygulamanın bulunan artıklarını görmek için: `build/SupurMac.app/Contents/MacOS/SupurMac --remnants <ad>`

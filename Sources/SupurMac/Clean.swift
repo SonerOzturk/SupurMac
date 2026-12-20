@@ -113,7 +113,7 @@ private let rules: [Rule] = [
 
 /// Kendi önbelleğimiz ve sistemin canlı tuttuğu, silinince sorun çıkaran öğeler.
 private let skipNames: Set<String> = [
-    "local.supurmac.tr", "local.supurmac.en", "com.apple.HomeKit", "CloudKit", "com.apple.ap.adprivacyd", "com.apple.homed",
+    "local.supurmac", "com.apple.HomeKit", "CloudKit", "com.apple.ap.adprivacyd", "com.apple.homed",
     "FamilyCircle", "com.apple.containermanagerd", "com.apple.Safari.SafeBrowsing", ".DS_Store",
 ]
 
@@ -570,7 +570,7 @@ struct CleanView: View {
         } label: {
             HStack {
                 Toggle("", isOn: $model.items[i].selected).labelsHidden()
-                Image(nsImage: NSWorkspace.shared.icon(forFile: item.url.path)).resizable().frame(width: 20, height: 20)
+                Image(nsImage: IconCache.icon(item.url.path)).resizable().frame(width: 20, height: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title).lineLimit(1)
                     Text(item.note.map { L($0) } ?? item.url.path.replacingOccurrences(of: FS.home.path, with: "~"))
@@ -706,7 +706,7 @@ struct FileTree: View {
 
         var body: some View {
             HStack(spacing: 6) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: entry.url.path)).resizable().frame(width: 16, height: 16)
+                Image(nsImage: IconCache.icon(entry.url.path)).resizable().frame(width: 16, height: 16)
                 Text(entry.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 if let s = entry.size {

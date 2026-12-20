@@ -1,12 +1,11 @@
 import Foundation
 
-/// Arayüz dili. Sıra: Ayarlar'daki seçim → paketin varsayılanı (SMDefaultLanguage) → sistem dili.
+/// Arayüz dili. Sıra: Ayarlar'daki seçim → sistem dili (Türkçe değilse İngilizce).
 enum Lang {
     static let key = "language"
 
     static var current: String {
         if let o = UserDefaults.standard.string(forKey: key), o == "tr" || o == "en" { return o }
-        if let b = Bundle.main.object(forInfoDictionaryKey: "SMDefaultLanguage") as? String { return b }
         return Locale.preferredLanguages.first?.hasPrefix("tr") == true ? "tr" : "en"
     }
 
@@ -244,5 +243,20 @@ enum English {
         "Daha fazla önbellek ve artık bulmak için açın": "Turn on to find more caches and leftovers",
         "Sistem Ayarları'nı Aç": "Open System Settings",
         "Yeniden kontrol et": "Check again",
+        // Artık türleri (genişletilmiş)
+        "Çökme raporu": "Crash Report",
+        "Eklenti": "Plug-in",
+        "Sistem eklentisi": "System Plug-in",
+        "Sistem görevi": "Launch Daemon",
+        "Yapılandırma": "Configuration",
+        "Sistem verisi": "System App Support",
+        "Sistem önbelleği": "System Cache",
+        "Sistem tercihleri": "System Preferences File",
+        "Yardımcı araç": "Privileged Helper",
+        "Sistem günlüğü": "System Logs",
+        "Kurulum kaydı": "Installer Receipt",
+        "Yönetici izni gerekebilir": "Admin permission may be needed",
+        "Komut satırı aracıyla paylaşılıyor": "Shared with a command-line tool",
+        "Aynı adlı bir komut satırı aracı bu klasörü kullanıyor; korunur": "A command-line tool with the same name uses this folder; kept",
     ]
 }

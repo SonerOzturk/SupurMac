@@ -264,7 +264,7 @@ struct AnalyzeView: View {
     private var table: some View {
         List(model.nodes, selection: $model.selection) { node in
             HStack(spacing: 10) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: node.url.path)).resizable().frame(width: 22, height: 22)
+                Image(nsImage: IconCache.icon(node.url.path)).resizable().frame(width: 22, height: 22)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(node.name).lineLimit(1).truncationMode(.middle)
                     HStack(spacing: 6) {

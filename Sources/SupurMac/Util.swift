@@ -208,3 +208,19 @@ enum NeverClean {
         UserDefaults.standard.set(s.sorted(), forKey: k)
     }
 }
+
+/// Finder ikonlarını bir kez yükler; satırlar yeniden çizilince tekrar sorgulanmaz.
+enum IconCache {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 2000
+        return c
+    }()
+
+    static func icon(_ path: String) -> NSImage {
+        if let i = cache.object(forKey: path as NSString) { return i }
+        let i = NSWorkspace.shared.icon(forFile: path)
+        cache.setObject(i, forKey: path as NSString)
+        return i
+    }
+}

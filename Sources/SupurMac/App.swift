@@ -4,8 +4,26 @@ import SwiftUI
 @main
 struct SupurMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    /// Dil değişince menü komutları da yeniden kurulsun.
+    @AppStorage(Lang.key) private var language = ""
 
     init() {
+        if CommandLine.arguments.contains("--apps") {
+            let t = Date()
+            let list = AppsModel.debugFindApps()
+            print("findApps: \(list.count) uygulama, \(Date().timeIntervalSince(t)) sn")
+            exit(0)
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--remnants"), i + 1 < CommandLine.arguments.count {
+            let q = CommandLine.arguments[i + 1].lowercased()
+            for app in AppsModel.debugFindApps() where app.name.lowercased().contains(q) || app.bundleID.lowercased() == q {
+                print("## \(app.name) (\(app.bundleID))")
+                for r in AppsModel.findRemnants(for: app) {
+                    print("  [\(r.safety.rawValue)] \(r.kind): \(r.url.path)")
+                }
+            }
+            exit(0)
+        }
         if CommandLine.arguments.contains("--scan") {
             CleanCLI.report()
             exit(0)
@@ -18,7 +36,21 @@ struct SupurMacApp: App {
                 .frame(minWidth: 880, minHeight: 580)
         }
         .defaultSize(width: 1040, height: 700)
-        .commands { CommandGroup(replacing: .newItem) {} }
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            // Uygulama menüsündeki adlar seçili dile göre (SüpürMac / SupurMac).
+            CommandGroup(replacing: .appInfo) {
+                Button(AppMenuText.about) { NSApp.orderFrontStandardAboutPanel(nil) }
+            }
+            CommandGroup(replacing: .appVisibility) {
+                Button(AppMenuText.hide) { NSApp.hide(nil) }.keyboardShortcut("h")
+                Button(AppMenuText.hideOthers) { NSApp.hideOtherApplications(nil) }.keyboardShortcut("h", modifiers: [.command, .option])
+                Button(AppMenuText.showAll) { NSApp.unhideAllApplications(nil) }
+            }
+            CommandGroup(replacing: .appTermination) {
+                Button(AppMenuText.quit) { NSApp.terminate(nil) }.keyboardShortcut("q")
+            }
+        }
 
         Settings { SettingsView().frame(width: 560, height: 620) }
     }
@@ -28,9 +60,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        // SwiftUI menüyü açılıştan hemen sonra kurar; adı ondan sonra uygula.
+        DispatchQueue.main.async { AppName.apply() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { AppName.apply() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}
+
+enum AppMenuText {
+    private static var tr: Bool { Lang.current == "tr" }
+    static var about: String { tr ? "\(Lang.appName) Hakkında" : "About \(Lang.appName)" }
+    static var hide: String { tr ? "Gizle: \(Lang.appName)" : "Hide \(Lang.appName)" }
+    static var hideOthers: String { tr ? "Diğerlerini Gizle" : "Hide Others" }
+    static var showAll: String { tr ? "Tümünü Göster" : "Show All" }
+    static var quit: String { tr ? "Çık: \(Lang.appName)" : "Quit \(Lang.appName)" }
+}
+
+/// Uygulamanın görünen adını seçili dile göre menüye ve pencereye uygular
+/// (Finder/Dock adı sistem diline göre InfoPlist.strings'ten gelir).
+enum AppName {
+    static func apply() {
+        let name = Lang.appName
+        for w in NSApp.windows where w.isVisible && w.styleMask.contains(.titled) && !(w is NSPanel) {
+            if w.title == "SüpürMac" || w.title == "SupurMac" || w.title.isEmpty { w.title = name }
+        }
+        guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
+        appMenu.title = name
+    }
 }
 
 enum AppSection: String, CaseIterable, Identifiable {
@@ -206,9 +263,16 @@ struct RootView: View {
             case .settings: SettingsView()
             }
         }
+        // Uygulama listesini açılışta arka planda hazırla; sekmeye geçince beklenmesin.
+        .task { if apps.apps.isEmpty { apps.load() } }
         // Dil değişince tüm metinler yeniden çizilsin.
         .id(language)
-        .onChange(of: language) { NSApp.mainWindow?.title = Lang.appName }
+        .onChange(of: language) {
+            // SwiftUI menüyü yeniden kurabiliyor; ad hemen ve kısa bir gecikmeyle tekrar uygulanır.
+            AppName.apply()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { AppName.apply() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { AppName.apply() }
+        }
     }
 }
 
