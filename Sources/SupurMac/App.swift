@@ -24,6 +24,18 @@ struct SupurMacApp: App {
             }
             exit(0)
         }
+        if CommandLine.arguments.contains("--optimize-check") {
+            // Yalnızca denetler, hiçbir şey çalıştırmaz.
+            let pressure = Int(SystemSampler.sysctlInt("kern.memorystatus_vm_pressure_level") ?? 1)
+            for id in OptTaskID.allCases {
+                print("\(id.rawValue): \(OptimizeEngine.inspect(id, pressure: pressure).state)")
+            }
+            let sampler = SystemSampler()
+            _ = sampler.sample()
+            Thread.sleep(forTimeInterval: 1)
+            print(sampler.sample())
+            exit(0)
+        }
         if CommandLine.arguments.contains("--scan") {
             CleanCLI.report()
             exit(0)
@@ -91,7 +103,7 @@ enum AppName {
 }
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case clean, apps, analyze, settings
+    case clean, apps, analyze, status, optimize, settings
     var id: String { rawValue }
 
     var title: String {
@@ -99,6 +111,8 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .clean: L("Temizle")
         case .apps: L("Uygulamalar")
         case .analyze: L("Analiz")
+        case .status: L("Durum")
+        case .optimize: L("Optimize")
         case .settings: L("Ayarlar")
         }
     }
@@ -108,6 +122,8 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .clean: "sparkles"
         case .apps: "square.grid.2x2"
         case .analyze: "chart.pie"
+        case .status: "gauge.with.dots.needle.67percent"
+        case .optimize: "bolt.heart"
         case .settings: "gearshape"
         }
     }
@@ -117,6 +133,8 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .clean: L("Önbellek, günlük ve geliştirici artıkları")
         case .apps: L("Uygulamaları artıklarıyla birlikte kaldırın")
         case .analyze: L("Diskte yer kaplayan klasörleri bulun")
+        case .status: L("İşlemci, bellek, disk, ağ ve pil durumu")
+        case .optimize: L("Bakım görevleri ve aksaklık düzeltmeleri")
         case .settings: ""
         }
     }
@@ -248,6 +266,8 @@ struct RootView: View {
     @StateObject private var clean = CleanModel()
     @StateObject private var apps = AppsModel()
     @StateObject private var analyze = AnalyzeModel()
+    @StateObject private var status = StatusModel()
+    @StateObject private var optimize = OptimizeModel()
 
     var body: some View {
         NavigationSplitView {
@@ -260,6 +280,8 @@ struct RootView: View {
             case .clean: CleanView(model: clean)
             case .apps: AppsView(model: apps)
             case .analyze: AnalyzeView(model: analyze)
+            case .status: StatusView(model: status)
+            case .optimize: OptimizeView(model: optimize)
             case .settings: SettingsView()
             }
         }

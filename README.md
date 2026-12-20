@@ -25,3 +25,5 @@ build/SupurMac.app/Contents/MacOS/SupurMac --scan
 ```
 
 Bir uygulamanın bulunan artıklarını görmek için: `build/SupurMac.app/Contents/MacOS/SupurMac --remnants <ad>`
+
+Bakım görevlerini hiçbir şey çalıştırmadan denetlemek için: `build/SupurMac.app/Contents/MacOS/SupurMac --optimize-check`
