@@ -8,6 +8,8 @@ A macOS cleanup utility (SwiftUI). Turkish build **SüpürMac**, English build *
 - **Temizle / Clean** — uygulama önbellekleri (sandbox kapsayıcıları ve Electron önbellekleri dahil), günlükler, geliştirici önbellekleri (Xcode, npm, Gradle, Cargo…), Çöp Sepeti. Her öğe silinecek dosyaların alt ağacıyla birlikte gösterilir; varsayılan olarak Çöp Sepeti'ne taşınır.
 - **Uygulamalar / Apps** — uygulamayı `~/Library` artıklarıyla birlikte kaldırır.
 - **Analiz / Analyze** — klasör boyutlarını ölçer, gezinme ve Çöp Sepeti'ne taşıma.
+- **Durum / Status** — işlemci, bellek, disk, ağ, pil ve ısı göstergeleri, en çok işlemci kullananlar ve sağlık puanı.
+- **Optimize** — önce denetleyen bakım görevleri (önbellek yenileme, bozuk kayıtlar, DNS, bellek, Spotlight…) ve tek tık aksaklık düzeltmeleri.
 - **Ayarlar / Settings** — dil, önbellek silme yöntemi, temizlikten hariç tutulanlar, hızlı kaldırma, Tam Disk Erişimi.
 
 ## Derleme / Build
