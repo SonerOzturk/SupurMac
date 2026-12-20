@@ -204,6 +204,24 @@ enum OptimizeEngine {
     /// Yönetici gerektiren görevleri tek parola sorusuyla çalıştırır.
     static func runAdmin(_ ids: [OptTaskID]) -> [OptTaskID: OptState] {
         guard !ids.isEmpty else { return [:] }
+        // Yönetici yardımcısı kuruluysa parola sormadan çalıştır.
+        if HelperTool.isInstalled {
+            var out: [OptTaskID: OptState] = [:]
+            for id in ids {
+                let cmd: String
+                switch id {
+                case .dns: cmd = "flush-dns"
+                case .purge: cmd = "purge"
+                case .periodic: cmd = "periodic"
+                case .spotlight: cmd = "rebuild-spotlight"
+                case .permissions: cmd = "repair-permissions"
+                default: continue
+                }
+                let r = HelperTool.run([cmd])
+                out[id] = r.ok ? .done(L("Tamamlandı")) : .failed(r.error.isEmpty ? L("Komut başarısız oldu") : r.error)
+            }
+            return out
+        }
         let uid = getuid()
         var lines = ["#!/bin/sh",
                      "run() { id=\"$1\"; shift; if \"$@\" >/dev/null 2>&1; then echo \"OK:$id\"; else echo \"FAIL:$id\"; fi; }"]

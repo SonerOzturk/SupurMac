@@ -465,5 +465,20 @@ enum English {
         "↑ Gönderme %@": "↑ Upload %@",
         "↓ İndirme": "↓ Download",
         "Ayrıntılar için çift tıklayın": "Double-click for details",
+        // Yönetici yardımcısı
+        "Yönetici yardımcısı": "Admin helper",
+        "Kaldır": "Remove",
+        "Güncelle": "Update",
+        "Kur": "Install",
+        "Root olarak çalışan süreçleri sonlandırmak ve Optimize'daki yönetici görevlerini parola sormadan çalıştırmak için. /Library/PrivilegedHelperTools klasörüne yalnızca belirli komutları kabul eden küçük bir betik kurulur ve /etc/sudoers.d altına yalnızca bu betiğe izin veren bir kural eklenir. Kurmazsanız bu işlemler her seferinde parola sorar.": "Lets you terminate processes running as root and run Optimize's admin tasks without a password. A small script that accepts only specific commands is installed in /Library/PrivilegedHelperTools, and a rule allowing only that script is added under /etc/sudoers.d. Without it, these actions ask for your password each time.",
+        "Kurulu: root süreçleri ve yönetici görevleri parola sormadan çalışır": "Installed: root processes and admin tasks run without a password",
+        "Eski sürüm kurulu; güncelleyin": "An older version is installed; update it",
+        "Kurulu değil": "Not installed",
+        "Kullanıcı adı desteklenmiyor": "User name not supported",
+        "%@ yönetici yardımcısını kurmak istiyor.": "%@ wants to install its admin helper.",
+        "%@ yönetici yardımcısını kaldırmak istiyor.": "%@ wants to remove its admin helper.",
+        "%@, “%@” sürecini sonlandırmak istiyor.": "%@ wants to terminate “%@”.",
+        "Yönetici izniyle sonlandırılıyor…": "Terminating with admin permission…",
+        "%@ sonlandırılamadı: %@": "Couldn't terminate %@: %@",
     ]
 }

@@ -619,12 +619,10 @@ final class StatusModel: ObservableObject {
             return
         }
         var failed = false
-        var denied = false
+        var denied: [Int32] = []
         func send(_ pid: Int32, _ sig: Int32) {
-            if kill(pid, sig) != 0 && errno != ESRCH {
-                failed = true
-                if errno == EPERM { denied = true }
-            }
+            guard kill(pid, sig) != 0 else { return }
+            if errno == EPERM { denied.append(pid) } else if errno != ESRCH { failed = true }
         }
         if let app = NSRunningApplication(processIdentifier: g.pid), app.bundleURL != nil {
             if force {
@@ -637,13 +635,32 @@ final class StatusModel: ObservableObject {
         } else {
             for m in g.members { send(m.pid, force ? SIGKILL : SIGTERM) }
         }
-        if !failed {
-            flash(force ? L("%@ zorla kapatıldı", g.name) : L("%@ kapatılması istendi", g.name))
-        } else {
-            flash(denied ? L("İzin reddedildi: %@ başka bir kullanıcıya ya da sisteme ait", g.name)
-                         : L("%@ sonlandırılamadı", g.name))
+        let done = force ? L("%@ zorla kapatıldı", g.name) : L("%@ kapatılması istendi", g.name)
+        guard !denied.isEmpty else {
+            flash(failed ? L("%@ sonlandırılamadı", g.name) : done)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshNow() }
+            return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshNow() }
+        // Başka kullanıcıya (root) ait: yönetici yardımcısıyla ya da tek seferlik parola sorusuyla.
+        let name = g.name
+        flash(L("Yönetici izniyle sonlandırılıyor…"))
+        Task {
+            let error: String? = await Task.detached(priority: .userInitiated) {
+                if HelperTool.isInstalled {
+                    for pid in denied {
+                        let r = HelperTool.run(["terminate", String(pid), force ? "KILL" : "TERM"])
+                        if r.ok || r.error.contains("not found") { continue }
+                        if r.error.contains("protected") { return L("Sistem süreci, sonlandırılamaz") }
+                        return r.error.isEmpty ? L("Çalıştırılamadı") : r.error
+                    }
+                    return nil
+                }
+                return HelperTool.killWithPrompt(denied, force: force, name: name)
+            }.value
+            flash(error.map { L("%@ sonlandırılamadı: %@", name, $0) } ?? done)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            refreshNow()
+        }
     }
 
     func flash(_ text: String) {

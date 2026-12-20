@@ -24,6 +24,10 @@ struct SupurMacApp: App {
             }
             exit(0)
         }
+        if CommandLine.arguments.contains("--helper-script") {
+            print(HelperTool.script, terminator: "")
+            exit(0)
+        }
         if CommandLine.arguments.contains("--optimize-check") {
             // Yalnızca denetler, hiçbir şey çalıştırmaz.
             let pressure = Int(SystemSampler.sysctlInt("kern.memorystatus_vm_pressure_level") ?? 1)
@@ -242,6 +246,7 @@ struct SettingsView: View {
                     Button { fullDiskAccess = FS.hasFullDiskAccess } label: { Image(systemName: "arrow.clockwise") }
                         .help(L("Yeniden kontrol et"))
                 }
+                HelperSettingsRow()
             }
         }
         .formStyle(.grouped)
@@ -361,6 +366,64 @@ struct Hero: View {
             }
             Text(title).font(.title2.weight(.semibold))
             Text(subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+    }
+}
+
+/// Ayarlar'da yönetici yardımcısının durumu, kurma ve kaldırma.
+struct HelperSettingsRow: View {
+    @State private var status = HelperTool.status
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: status == .installed ? "checkmark.shield.fill" : "lock.shield")
+                    .foregroundStyle(status == .installed ? .green : status == .outdated ? .orange : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Yönetici yardımcısı"))
+                    Text(statusText).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                if status != .notInstalled {
+                    Button(L("Kaldır")) { act(install: false) }.disabled(busy)
+                }
+                if status != .installed {
+                    Button(status == .outdated ? L("Güncelle") : L("Kur")) { act(install: true) }
+                        .buttonStyle(.borderedProminent).disabled(busy)
+                }
+            }
+            Text(L("Root olarak çalışan süreçleri sonlandırmak ve Optimize'daki yönetici görevlerini parola sormadan çalıştırmak için. /Library/PrivilegedHelperTools klasörüne yalnızca belirli komutları kabul eden küçük bir betik kurulur ve /etc/sudoers.d altına yalnızca bu betiğe izin veren bir kural eklenir. Kurmazsanız bu işlemler her seferinde parola sorar."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            status = HelperTool.status
+        }
+    }
+
+    private var statusText: String {
+        switch status {
+        case .installed: L("Kurulu: root süreçleri ve yönetici görevleri parola sormadan çalışır")
+        case .outdated: L("Eski sürüm kurulu; güncelleyin")
+        case .notInstalled: L("Kurulu değil")
+        }
+    }
+
+    private func act(install: Bool) {
+        busy = true
+        error = nil
+        Task {
+            let e = await Task.detached(priority: .userInitiated) {
+                install ? HelperTool.install() : HelperTool.uninstall()
+            }.value
+            error = e
+            status = HelperTool.status
+            busy = false
         }
     }
 }

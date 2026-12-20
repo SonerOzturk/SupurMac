@@ -29,3 +29,12 @@ build/SupurMac.app/Contents/MacOS/SupurMac --scan
 Bir uygulamanın bulunan artıklarını görmek için: `build/SupurMac.app/Contents/MacOS/SupurMac --remnants <ad>`
 
 Bakım görevlerini hiçbir şey çalıştırmadan denetlemek için: `build/SupurMac.app/Contents/MacOS/SupurMac --optimize-check`
+
+## Yönetici yardımcısı (isteğe bağlı)
+
+Ayarlar → Sistem izinleri → **Yönetici yardımcısı → Kur**. macOS yönetici parolasını bir kez sorar ve şunları kurar:
+
+- `/Library/PrivilegedHelperTools/local.supurmac.helper`: root'a ait küçük bir sh betiği; yalnızca `version`, `terminate PID [TERM|KILL]`, `flush-dns`, `purge`, `periodic`, `rebuild-spotlight`, `repair-permissions` komutlarını kabul eder. launchd, WindowServer, kernel_task gibi kritik süreçleri reddeder.
+- `/etc/sudoers.d/supurmac`: yalnızca bu betiğin, yalnızca sizin kullanıcınız tarafından parolasız çalıştırılmasına izin veren tek satırlık bir kural (`visudo -c` ile doğrulanır).
+
+Kurulduktan sonra Durum'daki root süreçleri ve Optimize'daki yönetici görevleri parola sormadan çalışır. Kurulu değilken bu işlemler her seferinde parola sorar. **Kaldır** düğmesi iki dosyayı da siler. `SupurMac --helper-script` betiğin içeriğini yazdırır.
