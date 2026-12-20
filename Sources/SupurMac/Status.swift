@@ -638,6 +638,7 @@ final class StatusModel: ObservableObject {
         let done = force ? L("%@ zorla kapatıldı", g.name) : L("%@ kapatılması istendi", g.name)
         guard !denied.isEmpty else {
             flash(failed ? L("%@ sonlandırılamadı", g.name) : done)
+            if !force && !failed { checkStillRunning(g) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshNow() }
             return
         }
@@ -658,8 +659,18 @@ final class StatusModel: ObservableObject {
                 return HelperTool.killWithPrompt(denied, force: force, name: name)
             }.value
             flash(error.map { L("%@ sonlandırılamadı: %@", name, $0) } ?? done)
+            if error == nil && !force { checkStillRunning(g) }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             refreshNow()
+        }
+    }
+
+    /// Bazı süreçler (ör. mdworker_shared) kapatma isteğini yok sayar; bunu kullanıcıya söyle.
+    private func checkStillRunning(_ g: ProcGroup) {
+        let pids = g.members.map(\.pid)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            let alive = pids.contains { kill($0, 0) == 0 || errno == EPERM }
+            if alive { self?.flash(L("%@ kapatma isteğini yok saydı; Zorla Çık'ı deneyin", g.name)) }
         }
     }
 

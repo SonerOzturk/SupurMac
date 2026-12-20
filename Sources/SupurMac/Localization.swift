@@ -480,5 +480,6 @@ enum English {
         "%@, “%@” sürecini sonlandırmak istiyor.": "%@ wants to terminate “%@”.",
         "Yönetici izniyle sonlandırılıyor…": "Terminating with admin permission…",
         "%@ sonlandırılamadı: %@": "Couldn't terminate %@: %@",
+        "%@ kapatma isteğini yok saydı; Zorla Çık'ı deneyin": "%@ ignored the quit request; try Force Quit",
     ]
 }
