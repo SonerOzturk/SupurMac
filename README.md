@@ -3,7 +3,7 @@
 macOS temizlik aracı (SwiftUI). Tek uygulama; adı arayüz diline göre **SüpürMac** (Türkçe) ya da **SupurMac** (İngilizce) görünür.
 A macOS cleanup utility (SwiftUI). One app, shown as **SüpürMac** in Turkish and **SupurMac** in English.
 
-**[⬇ İmzalı ve noter onaylı sürümü indir / Download the signed, notarized build](https://github.com/SonerOzturk/SupurMac-Releases/releases/latest)**
+**[⬇ İmzalı ve onaylı sürümü indir / Download the signed, notarized build](https://github.com/SonerOzturk/SupurMac-Releases/releases/latest)**
 
 ## Bölümler / Sections
 
