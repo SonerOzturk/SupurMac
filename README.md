@@ -41,13 +41,3 @@ Ayarlar → Sistem izinleri → **Yönetici yardımcısı → Kur**. macOS yöne
 
 Kurulduktan sonra Durum'daki root süreçleri ve Optimize'daki yönetici görevleri parola sormadan çalışır. Kurulu değilken bu işlemler her seferinde parola sorar. **Kaldır** düğmesi iki dosyayı da siler. `SupurMac --helper-script` betiğin içeriğini yazdırır.
 
-## Dağıtım (App Store dışı)
-
-`./release.sh` imzalı, Apple noter onaylı ve zımbalı `build/SupurMac-<sürüm>.dmg` üretir (Apple Silicon + Intel).
-Gerekenler:
-
-- login anahtar zincirinde **Developer ID Application** sertifikası (ve Apple'ın Developer ID G2 ara sertifikası),
-- `xcrun notarytool store-credentials supurmac-notary --team-id <TAKIM> --apple-id <APPLE_ID>` ile kaydedilmiş noter profili.
-
-Farklı bir sertifika ya da profil için `IDENTITY=... NOTARY_PROFILE=... ./release.sh`.
-Uygulama yönetici yardımcısı, süreç sonlandırma ve sistem geneli temizlik kullandığı için Mac App Store'un korumalı alan (sandbox) kurallarına uymaz; App Store dışından dağıtılır.
