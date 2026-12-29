@@ -157,6 +157,20 @@ enum Running {
         Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() })
     }
 
+    /// Paket kimlikleri ve uygulama adları (küçük harf): bazı önbellek klasörleri yalnızca adı taşır.
+    static func identifiers() -> Set<String> {
+        bundleIDs().union(NSWorkspace.shared.runningApplications.compactMap { $0.localizedName?.lowercased() })
+    }
+
+    /// Klasör adı uygulama adından farklı olanlar.
+    private static let aliases = ["google": "com.google.chrome", "code": "com.microsoft.vscode",
+                                  "codex": "com.openai.codex", "zen": "app.zen-browser.zen"]
+
+    static func contains(_ owner: String?, in running: Set<String>) -> Bool {
+        guard let o = owner?.lowercased() else { return false }
+        return running.contains(o) || aliases[o].map(running.contains) == true
+    }
+
     static func apps(withBundleID id: String) -> [NSRunningApplication] {
         NSRunningApplication.runningApplications(withBundleIdentifier: id)
     }

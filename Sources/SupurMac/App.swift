@@ -49,6 +49,10 @@ struct SupurMacApp: App {
             }
             exit(0)
         }
+        if CommandLine.arguments.contains("--scan-model") {
+            MainActor.assumeIsolated { CleanCLI.reportModel() }
+            exit(0)
+        }
         if CommandLine.arguments.contains("--scan") {
             CleanCLI.report()
             exit(0)

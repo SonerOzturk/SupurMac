@@ -6,7 +6,7 @@ import Foundation
 enum HelperTool {
     static let path = "/Library/PrivilegedHelperTools/local.supurmac.helper"
     static let sudoersPath = "/etc/sudoers.d/supurmac"   // sudo, adında nokta olan dosyaları yok sayar
-    static let version = "1"
+    static let version = "2"
 
     /// Yardımcının tam içeriği. Kurulu dosya bununla karşılaştırılarak güncel olup olmadığı anlaşılır.
     static let script = """
@@ -44,13 +44,21 @@ enum HelperTool {
         /usr/sbin/periodic daily weekly monthly ;;
       rebuild-spotlight)
         /usr/bin/mdutil -E / ;;
+      clean-simulator-caches)
+        d=/Library/Developer/CoreSimulator/Caches
+        [ -d "$d" ] && [ ! -L "$d" ] || exit 0
+        /usr/bin/find "$d" -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} + ;;
+      erase-logs)
+        /usr/bin/log erase ;;
+      clean-system-logs)
+        /usr/bin/find /private/var/log -xdev -type f \\( -name '*.gz' -o -name '*.bz2' -o -name '*.[0-9]' \\) -delete ;;
       repair-permissions)
         # Kullanıcı kimliği argümandan değil, sudo'yu çağıran kullanıcıdan alınır.
         [ -n "${SUDO_USER:-}" ] || { echo "no invoking user" >&2; exit 1; }
         uid="$(/usr/bin/id -u "$SUDO_USER")" || exit 1
         /usr/sbin/diskutil resetUserPermissions / "$uid" ;;
       *)
-        echo "usage: version | terminate PID [TERM|KILL] | flush-dns | purge | periodic | rebuild-spotlight | repair-permissions" >&2
+        echo "usage: version | terminate PID [TERM|KILL] | flush-dns | purge | periodic | rebuild-spotlight | clean-simulator-caches | erase-logs | clean-system-logs | repair-permissions" >&2
         exit 64 ;;
     esac
 
@@ -70,6 +78,42 @@ enum HelperTool {
     @discardableResult
     static func run(_ args: [String]) -> OptimizeEngine.ShellResult {
         OptimizeEngine.shell("/usr/bin/sudo", ["-n", path] + args)
+    }
+
+    /// Yardımcının birkaç komutunu çalıştırır: kuruluysa parolasız, değilse tek parola sorusuyla.
+    /// Başarısız komutların hata metinlerini döndürür.
+    static func runBatch(_ commands: [String]) -> [String: String] {
+        var errors: [String: String] = [:]
+        if isInstalled {
+            for c in commands {
+                let r = run([c])
+                if !r.ok { errors[c] = r.error.isEmpty ? L("Komut başarısız oldu") : r.error }
+            }
+            return errors
+        }
+        func all(_ reason: String) -> [String: String] {
+            Dictionary(commands.map { ($0, reason) }, uniquingKeysWith: { a, _ in a })
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SupurMac-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let helper = dir.appendingPathComponent("helper.sh"), batch = dir.appendingPathComponent("batch.sh")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try script.write(to: helper, atomically: true, encoding: .utf8)
+            let lines = commands.map {
+                "/bin/sh '\(helper.path)' \($0) >/dev/null 2>&1 || { echo 'FAILED:\($0);' >&2; rc=1; }"
+            }
+            try ("#!/bin/sh\nrc=0\n" + lines.joined(separator: "\n") + "\nexit $rc\n")
+                .write(to: batch, atomically: true, encoding: .utf8)
+        } catch {
+            return all(error.localizedDescription)
+        }
+        guard let e = runAsAdmin(batch.path, prompt: L("%@ sistem verilerini temizlemek istiyor.", Lang.appName))
+        else { return [:] }
+        guard e.contains("FAILED:") else { return all(e) }
+        for c in commands where e.contains("FAILED:\(c);") { errors[c] = L("Komut başarısız oldu") }
+        return errors
     }
 
     /// Kullanıcı adı sudo kuralına yazılacağı için yalnızca güvenli karakterlere izin verilir.

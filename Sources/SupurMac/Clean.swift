@@ -14,6 +14,7 @@ struct CleanItem: Identifiable {
     var permanentContents = false
     /// Önbelleğin sahibi olduğu düşünülen paket kimliği (çalışıyorsa atlanır).
     var owner: String?
+    var action: CleanAction = .files
 }
 
 struct CleanFailure: Identifiable {
@@ -26,6 +27,8 @@ struct CleanFailure: Identifiable {
 struct CleanResult {
     var freed: Int64 = 0
     var count = 0
+    /// Çöp Sepeti'ne taşınamayan, doğrudan silinen öğeler (sistem verileri, simülatör sürümleri).
+    var permanentCount = 0
     var failures: [CleanFailure] = []
     var toTrash = true
     var cancelled = false
@@ -100,6 +103,10 @@ private let rules: [Rule] = [
     Rule(group: "Geliştirici", path: "~/.cache", mode: .eachChild, safety: .review,
          note: "Araç önbelleği; modeller gibi yeniden indirmesi uzun süren veriler olabilir"),
 
+    Rule(group: "Geliştirici", path: "~/.gradle/daemon", mode: .whole, safety: .safe, title: "Gradle hizmet günlükleri"),
+    Rule(group: "Geliştirici", path: "~/Library/Unity/cache", mode: .whole, safety: .review,
+         title: "Unity paket önbelleği", note: "Unity gerektiğinde yeniden indirir"),
+
     // Sistem
     Rule(group: "Sistem", path: "~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads", mode: .whole,
          safety: .safe, title: "Mail ekleri", note: "Mail iletilerindeki ekler kaybolmaz, gerekince yeniden indirilir"),
@@ -120,6 +127,7 @@ private let skipNames: Set<String> = [
 /// Electron/Chromium uygulamalarının yeniden oluşturduğu önbellek klasör adları.
 private let browserCacheNames: Set<String> = [
     "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache",
+    "GraphiteDawnCache", "Cache_Data", "CachedData", "CachedExtensionVSIXs", "crx_cache", "extensions_crx_cache",
     "ShaderCache", "CacheStorage", "ScriptCache", "component_crx_cache", "Crashpad",
 ]
 
@@ -246,7 +254,8 @@ final class CleanModel: ObservableObject {
     }
 
     var selectedSize: Int64 { items.filter(\.selected).reduce(0) { $0 + $1.size } }
-    var totalSize: Int64 { items.reduce(0) { $0 + $1.size } }
+    var totalSize: Int64 { items.filter { $0.safety != .blocked }.reduce(0) { $0 + $1.size } }
+    var selectedPermanentCount: Int { items.filter { $0.selected && $0.action.isPermanent }.count }
 
     func scan() {
         task?.cancel()
@@ -257,7 +266,9 @@ final class CleanModel: ObservableObject {
         task = Task {
             let neverPaths = NeverClean.paths
             let neverNames = NeverClean.names
-            let running = Running.bundleIDs()
+            let running = Running.identifiers()
+            let extras = Task.detached { await Self.scanExtras() }
+            defer { extras.cancel() }
             let targets = await Task.detached { Self.collectTargets() }.value
             var found: [CleanItem] = []
             var seen = Set<String>()
@@ -288,7 +299,7 @@ final class CleanModel: ObservableObject {
                                              safety: safety(for: rule, owner: t.owner), size: size, selected: false,
                                              note: rule.note, permanentContents: { if case .trashContents = rule.mode { return true }; return false }(),
                                              owner: t.owner)
-                        if let o = t.owner, running.contains(o.lowercased()) {
+                        if Running.contains(t.owner, in: running) {
                             item.note = "Uygulama çalışıyor, kapatınca temizleyin"
                         } else {
                             item.selected = item.safety == .safe
@@ -301,8 +312,37 @@ final class CleanModel: ObservableObject {
             }
             if Task.isCancelled { return }
             items = sorted(found)
+            status = L("Projeler ve sistem verileri aranıyor")
+            let more = await withTaskCancellationHandler { await extras.value } onCancel: { extras.cancel() }
+            if Task.isCancelled { return }
+            for (e, size) in more where size > 0 {
+                let path = e.url.standardizedFileURL.path
+                guard !neverPaths.contains(path), !neverNames.contains(e.url.lastPathComponent),
+                      seen.insert(path).inserted, !FS.isProtected(e.url) else { continue }
+                var item = CleanItem(url: e.url, title: L(e.title), group: e.group, safety: e.safety, size: size,
+                                     selected: false, note: e.note, owner: e.owner, action: e.action)
+                if Running.contains(e.owner, in: running) {
+                    item.note = "Uygulama çalışıyor, kapatınca temizleyin"
+                } else {
+                    item.selected = item.safety == .safe
+                }
+                found.append(item)
+            }
+            items = sorted(found)
             progress = 1
             phase = .review
+        }
+    }
+
+    /// Ek kaynakları paralel tarar ve boyutu bilinmeyenleri ölçer.
+    nonisolated fileprivate static func scanExtras() async -> [(ExtraItem, Int64)] {
+        await withTaskGroup(of: [(ExtraItem, Int64)].self) { group in
+            for source in ExtraScan.sources {
+                group.addTask {
+                    source().map { ($0, $0.size ?? FS.size(of: $0.url, cancelled: { Task.isCancelled })) }
+                }
+            }
+            return await group.reduce(into: []) { $0 += $1 }
         }
     }
 
@@ -319,7 +359,8 @@ final class CleanModel: ObservableObject {
                 for c in FS.children(of: base) ?? [] where !skipNames.contains(c.lastPathComponent) {
                     let name = c.lastPathComponent
                     let owner = name.split(separator: ".").count >= 3
-                        ? (name.hasSuffix(".binarycookies") ? String(name.dropLast(14)) : name) : nil
+                        ? (name.hasSuffix(".binarycookies") ? String(name.dropLast(14)) : name)
+                        : rule.path == "~/Library/Caches" ? name : nil
                     out.append(Target(ruleIndex: i, url: c, title: name, owner: owner, splittable: true))
                 }
             case .perContainer(let sub):
@@ -367,7 +408,7 @@ final class CleanModel: ObservableObject {
 
     private func sorted(_ list: [CleanItem]) -> [CleanItem] {
         var order: [String] = []
-        for r in rules where !order.contains(r.group) { order.append(r.group) }
+        for g in rules.map(\.group) + ExtraScan.groupOrder where !order.contains(g) { order.append(g) }
         return list.sorted {
             let a = order.firstIndex(of: $0.group) ?? 0, b = order.firstIndex(of: $1.group) ?? 0
             return a != b ? a < b : $0.size > $1.size
@@ -377,7 +418,7 @@ final class CleanModel: ObservableObject {
     func preset(_ kind: String) {
         for i in items.indices {
             switch kind {
-            case "all": items[i].selected = true
+            case "all": items[i].selected = items[i].safety != .blocked
             case "none": items[i].selected = false
             default: items[i].selected = items[i].safety == .safe && items[i].note?.contains("çalışıyor") != true
             }
@@ -397,28 +438,44 @@ final class CleanModel: ObservableObject {
     }
 
     func clean() {
-        let selected = items.filter(\.selected)
+        let selected = items.filter { $0.selected && $0.safety != .blocked }
         guard !selected.isEmpty else { return }
         phase = .cleaning
         progress = 0
         let toTrash = !Prefs.permanentCacheRemoval
         result = CleanResult(toTrash: toTrash)
         task = Task {
-            let running = Running.bundleIDs()
+            let running = Running.identifiers()
+            var admin: [(CleanItem, String)] = []
             for (n, item) in selected.enumerated() {
                 if Task.isCancelled { result.cancelled = true; break }
                 status = L("Temizleniyor: %@", item.title)
                 progress = Double(n) / Double(selected.count)
-                if let o = item.owner, running.contains(o.lowercased()) {
+                if Running.contains(item.owner, in: running) {
                     result.failures.append(.init(title: item.title, path: item.url.path, reason: L("Uygulama çalışıyor")))
                     continue
                 }
+                // Yönetici isteyenler sonda, tek parola sorusuyla topluca çalışır.
+                if case .admin(let command) = item.action { admin.append((item, command)); continue }
                 let failures = await Task.detached { Self.remove(item, toTrash: toTrash) }.value
                 if failures.isEmpty {
                     result.freed += item.size
-                    result.count += 1
+                    if item.action.isPermanent { result.permanentCount += 1 } else { result.count += 1 }
                 } else {
                     result.failures.append(contentsOf: failures)
+                }
+            }
+            if !admin.isEmpty, !result.cancelled {
+                status = L("Sistem verileri temizleniyor")
+                let commands = admin.map(\.1)
+                let errors = await Task.detached { HelperTool.runBatch(commands) }.value
+                for (item, command) in admin {
+                    if let reason = errors[command] {
+                        result.failures.append(.init(title: item.title, path: item.url.path, reason: reason))
+                    } else {
+                        result.freed += item.size
+                        result.permanentCount += 1
+                    }
                 }
             }
             progress = 1
@@ -433,6 +490,14 @@ final class CleanModel: ObservableObject {
         var failures: [CleanFailure] = []
         func fail(_ url: URL, _ error: Error) {
             failures.append(.init(title: item.title, path: url.path, reason: FS.reason(for: error, url: url)))
+        }
+        if case .simulatorRuntime(let id) = item.action {
+            let r = OptimizeEngine.shell("/usr/bin/xcrun", ["simctl", "runtime", "delete", id])
+            if !r.ok {
+                failures.append(.init(title: item.title, path: item.url.path,
+                                      reason: r.error.isEmpty ? L("Komut başarısız oldu") : r.error))
+            }
+            return failures
         }
         if item.permanentContents {
             for c in FS.children(of: item.url) ?? [] {
@@ -549,6 +614,10 @@ struct CleanView: View {
                       systemImage: permanent ? "exclamationmark.triangle" : "trash")
                     .foregroundStyle(permanent ? .orange : .secondary)
                     .help(L("Ayarlar'dan değiştirilebilir"))
+                if !permanent, model.selectedPermanentCount > 0 {
+                    Label(L("%ld sistem öğesi kalıcı silinir", model.selectedPermanentCount),
+                          systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
                 Spacer()
                 Button(!permanent ? L("%@ Çöpe Taşı", formatBytes(model.selectedSize))
                                          : L("%@ Kalıcı Sil", formatBytes(model.selectedSize))) { model.clean() }
@@ -569,7 +638,7 @@ struct CleanView: View {
             }
         } label: {
             HStack {
-                Toggle("", isOn: $model.items[i].selected).labelsHidden()
+                Toggle("", isOn: $model.items[i].selected).labelsHidden().disabled(item.safety == .blocked)
                 Image(nsImage: IconCache.icon(item.url.path)).resizable().frame(width: 20, height: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(item.title).lineLimit(1)
@@ -600,6 +669,8 @@ struct CleanView: View {
                  subtitle: (model.result.toTrash
                      ? L("%ld öğe Çöp Sepeti'ne taşındı. Yer, Çöp Sepeti boşaltılınca açılır.", model.result.count)
                      : L("%ld öğe kalıcı olarak silindi.", model.result.count))
+                     + (model.result.toTrash && model.result.permanentCount > 0
+                        ? "\n" + L("%ld sistem öğesi kalıcı olarak silindi.", model.result.permanentCount) : "")
                      + (model.result.cancelled ? "\n" + L("İşlem durduruldu.") : ""))
             if !model.result.failures.isEmpty {
                 List {
@@ -733,7 +804,25 @@ func copyToPasteboard(_ s: String) {
 // MARK: - Komut satırı raporu (Supurge --scan): tarayıcıyı arayüzsüz doğrulamak için.
 
 enum CleanCLI {
-    static func report() {
+    /// Temizle sayfasının kullandığı modelin sonucu: gruplar, seçimler ve notlar. Hiçbir şey silmez.
+    @MainActor static func reportModel() {
+        let model = CleanModel()
+        let start = Date()
+        model.scan()
+        while model.phase == .scanning, Date().timeIntervalSince(start) < 120 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        print("Toplam \(formatBytes(model.totalSize)) · seçili \(formatBytes(model.selectedSize)) · \(model.items.count) öğe · "
+              + "kalıcı seçili \(model.selectedPermanentCount) · \(Int(Date().timeIntervalSince(start))) sn")
+        for g in model.groups {
+            print("== \(L(g))")
+            for i in model.items where i.group == g {
+                print(" \(i.selected ? "[x]" : "[ ]") \(formatBytes(i.size)) · \(i.title) · \(i.safety) · \(i.note.map { L($0) } ?? i.url.path)")
+            }
+        }
+    }
+
+    static func report(limit: Int = 80) {
         let targets = CleanModel.debugTargets()
         var rows: [(String, Int64, String)] = []
         for t in targets {
@@ -743,10 +832,19 @@ enum CleanCLI {
                 rows.append((rules[t.ruleIndex].group, size, title + "  [" + u.path + "]"))
             }
         }
+        for source in ExtraScan.sources {
+            for e in source() {
+                let size = e.size ?? FS.size(of: e.url)
+                if size > 0 { rows.append((e.group, size, e.title + "  [" + e.url.path + "]")) }
+            }
+        }
         rows.sort { $0.1 > $1.1 }
-        let total = rows.reduce(0) { $0 + $1.1 }
+        let total = rows.filter { $0.0 != ExtraScan.separate }.reduce(0) { $0 + $1.1 }
+        for (g, list) in Dictionary(grouping: rows, by: \.0).sorted(by: { $0.key < $1.key }) {
+            print("  \(g): \(formatBytes(list.reduce(0) { $0 + $1.1 })) · \(list.count)")
+        }
         print("Toplam: \(formatBytes(total)) · \(rows.count) öğe")
-        for r in rows.prefix(60) { print(formatBytes(r.1).padding(toLength: 10, withPad: " ", startingAt: 0), r.0, "·", r.2) }
+        for r in rows.prefix(limit) { print(formatBytes(r.1).padding(toLength: 10, withPad: " ", startingAt: 0), r.0, "·", r.2) }
     }
 }
 
